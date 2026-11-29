@@ -280,10 +280,13 @@ def _experts_on(monkeypatch, capability: int):
         "requant_weight_ue8m0_inplace",
         lambda w, s, block: calls.append(f"requant{tuple(w.shape)}"),
     )
+
+    def pack_weight_scales(scale, n, k):
+        calls.append(f"pack{(n, k)}")
+        return scale.int()
+
     monkeypatch.setattr(
-        experts_module.deepgemm,
-        "pack_weight_scales",
-        lambda scale, n, k: calls.append(f"pack{(n, k)}") or scale.int(),
+        experts_module.deepgemm, "pack_weight_scales", pack_weight_scales
     )
     return experts_module.DeepEPM2NExperts("deepgemm", 128), calls
 
