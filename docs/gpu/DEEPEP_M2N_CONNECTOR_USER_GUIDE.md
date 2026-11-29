@@ -36,8 +36,10 @@ Supported models:
   stay local). DBO runs eager or with CUDA graphs, with or without MTP,
   with decode-only micro-batching, each micro-batch keeping its own DSA
   top-k state. Attention TP > 1 and micro-batched prefill are rejected.
+- Qwen3.5/Qwen3.6 MoE (`Qwen3_5MoeForConditionalGeneration`), text-only with
+  `--language-model-only` and without DBO. Attention runs the shared expert.
 
-DeepSeek-V3 and Qwen3.5/Qwen3.6 MoE are rejected with this connector.
+DeepSeek-V3 is rejected with this connector.
 
 ## How it works
 
@@ -201,6 +203,7 @@ Unknown keys are rejected. All keys are optional.
 | `num_sms` | `int` | `0` | SMs used by the dispatch/combine kernels. `0` uses a fixed fraction of the device. |
 | `num_qps` | `int` | `0` | RDMA queue pairs per transport buffer. `0` uses the transport's default. |
 | `expert_num_sms` | `int` | `0` | SMs used by the FFN's DeepGEMM expert kernels; must be even. `0` uses all SMs. With DBO, a value that leaves SMs for the other lane's transport kernels avoids delaying overlapping GEMMs. |
+| `combine_sm_handoff` | `bool` | `false` | FFN only, CUDA graphs with DBO in one NVLink domain: each captured expert pass starts only once every block of the other lane's preceding combine is running, so the combine gets its SMs before the DeepGEMM grid takes them all; the expert pass uses the rest and takes the combine's SMs when it exits. Helps when the combine waits behind the GEMMs; can cost throughput when the FFN is weight-bound, so measure per deployment. Elsewhere (one lane, several NVLink domains) it stays off with a warning. |
 | `cpu_timeout_s` | `int` | `120` | Transport host-wait timeout. |
 | `gpu_timeout_s` | `int` | `120` | Transport kernel-spin timeout. |
 | `network` | `object` | see below | Fabric settings. |
@@ -344,9 +347,10 @@ Send API traffic only to the Attention server. For eager, DBO, Attention TP
 and FP8 examples, see the
 [DeepEP M2N recipes](../../recipe/gpu/DeepEPM2NAFDConnector/README.md).
 
-For BF16 Qwen3-30B-A3B, the FFN side can instead run as the standalone FFN
-service (`torchrun -m afd_plugin.ffn_faas serve --backend gpu-deepep-m2n`),
-which loads only the routed experts and constructs no vLLM Worker; see the
+For BF16 Qwen3-30B-A3B and text-only Qwen3.6-35B-A3B, the FFN side can
+instead run as the standalone FFN service
+(`torchrun -m afd_plugin.ffn_faas serve --backend gpu-deepep-m2n`), which
+constructs no vLLM Worker; see the
 [standalone GPU FFN service guide](STANDALONE_FFN_SERVICE.md).
 
 ## Validation
@@ -360,14 +364,15 @@ which loads only the routed experts and constructs no vLLM Worker; see the
   dispatch, DeepGEMM experts and combine against references on one node.
 - Model E2E: the Qwen3 MoE cases `afd-deepep-m2n-*-2a2f` in
   [`tests/e2e`](../../tests/e2e/README.md#deepep-m2n-scenarios) (eager, graph,
-  graph + DBO, and Attention TP2), the same five DeepSeek-V2-Lite cases and
-  the two-pod cases in
-  `tests/e2e/models/qwen3_moe/test_qwen3_moe_multi_pod.py`.
+  graph + DBO, and Attention TP2), the same five DeepSeek-V2-Lite cases, the
+  Qwen3.6 MoE eager, graph and Attention TP2 graph cases, and the two-pod
+  cases in `tests/e2e/models/qwen3_moe/test_qwen3_moe_multi_pod.py`.
 
 ## Requirements and limitations
 
 - SM90 or newer on every rank; the handshake rejects older GPUs.
-- Qwen3 MoE with every layer MoE and no shared expert, or DeepSeek-V2.
+- Qwen3 MoE with every layer MoE and no shared expert, DeepSeek-V2, or
+  text-only Qwen3.5/Qwen3.6 MoE without DBO.
 - `compute_gate_on_attention=true` on both roles; EPLB is not supported.
 - FFN TP must be 1; FFN EP size equals `num_ffn_ranks`.
 - `num_experts` must be divisible by `num_ffn_ranks`.

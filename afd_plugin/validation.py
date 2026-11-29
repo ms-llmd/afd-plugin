@@ -56,6 +56,7 @@ ATTENTION_ROUTING_MODEL_ARCHITECTURES: Final[tuple[str, ...]] = (
     "DeepseekV2ForCausalLM",
     "GlmMoeDsaForCausalLM",
     "GlmMoeDsaRoutedExperts",
+    "Qwen3_5MoeForConditionalGeneration",
 )
 
 
