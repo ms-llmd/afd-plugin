@@ -413,6 +413,13 @@ class FFNRoutedExperts:
             get_mk_alignment_for_contiguous_layout()[0] if self._grouped else 1
         )
         self._fp8_ue8m0 = self._grouped and is_deep_gemm_e8m0_used()
+        if self._grouped:
+            logger.info(
+                "routed experts: grouped rows run in place on vLLM's grouped "
+                "DeepGEMM (group alignment %d, %d MoE layers)",
+                self._group_alignment,
+                len(self._kernels),
+            )
         self.spec = ExpertsSpec(
             expert_ids=expert_ids,
             payload_formats=payload_formats,
