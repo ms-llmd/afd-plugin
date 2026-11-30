@@ -579,7 +579,13 @@ connector's `max_received_rows`, once, shared by every layer and micro-batch,
 so CUDA-graph capture never allocates them. For each MoE layer and stage, in
 Attention's order, it receives the routed rows, runs
 `connector.run_experts(payload, experts.layer(i))`, which calls vLLM's kernel
-on the rows, and sends the weighted rows back; at the end of the step it calls
+on the rows, and sends the weighted rows back. Rows grouped per expert on a
+DeepGEMM FP8 layer (Hopper) skip `FusedMoEExpertsModular.apply`, whose permute
+and gather would rebuild a layout the connector already delivered: the
+experts ask for DeepGEMM's M alignment in `ExpertsSpec.group_alignment`, the
+transport pads each group to it, and vLLM's grouped DeepGEMM GEMMs and
+SiLU-quant kernel run on the receive buffer in place, with the routing weight
+folded into the second GEMM's per-row input scales. At the end of the step it calls
 `connector.synchronize_lanes()`. vLLM's MoE layer forward (router,
 all-to-all) never runs on this runner. Dense (non-MoE) layers and shared
 experts have no owner on this path, so the model adapters reject them.

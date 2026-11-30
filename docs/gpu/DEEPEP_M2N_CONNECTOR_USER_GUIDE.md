@@ -71,7 +71,11 @@ For every MoE layer and stage, in the same order on every rank:
 - FFN `recv_attn_output()` receives the rows for its local experts,
   `run_experts()` runs them on the experts kernel vLLM built for the layer
   (selected by `--moe-backend`), and `send_ffn_output()` sends the weighted
-  rows back.
+  rows back. The rows arrive grouped per local expert. With block-FP8 experts
+  on `deep_gemm` (Hopper), the transport pads each expert's group to
+  DeepGEMM's M alignment (128 rows) and vLLM's grouped DeepGEMM GEMMs read
+  the receive buffer in place, without the scatter into and gather from
+  vLLM's own layout; other kernels get the groups packed back to back.
 
 Dispatch and combine are collectives over the whole AFD world: every rank
 takes part in every MoE layer and stage, including ranks with no tokens. An

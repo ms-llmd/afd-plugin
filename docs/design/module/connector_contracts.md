@@ -198,7 +198,12 @@ weights, FP8 scales and per-slot counts; `K = 1` for rows grouped per expert,
 `K = top_k` for token rows) and calls one layer's `LayerExperts`
 (`experts(rows, out)`); the runner describes its experts in an `ExpertsSpec`
 (expert ids per layer, accepted wire formats, FP8 scale rounding, a kernel
-descriptor) that the connector checks across ranks.
+descriptor, the group alignment) that the connector checks across ranks.
+Rows grouped per expert may come as DeepGEMM's prefix-sum layout instead of
+slot ids (`group_ends`, each group starting at a multiple of
+`ExpertsSpec.group_alignment`): kernels that read that layout in place, such
+as vLLM's grouped DeepGEMM GEMM, then skip any permute, and the others derive
+the slot ids on demand (`RoutedRows.route_ids()`).
 
 | Surface | Caller and current responsibility |
 | --- | --- |
@@ -231,9 +236,9 @@ The current plugin-owned objects are:
 | `AFDTransferState` | Empty base for backend-specific state such as CAMP2P handles or async CAM state. | **Draft** under [#88](https://github.com/JiusiServe/afd-plugin/issues/88). |
 | `AFDA2FTransferPayload` | Attention-to-FFN hidden states, common metadata, and optional router logits, token-aligned input IDs, or the routed top-k (`topk_ids` with `topk_weights`). A quantized transport also carries `activation_scale`, the E8M0 MX scale, `(tokens, ceil(hidden / 32))`, that describes `hidden_states` row for row. | **Draft** and scheduled for state splitting in [#105](https://github.com/JiusiServe/afd-plugin/issues/105). |
 | `AFDF2ATransferPayload` | Structured routed/shared FFN outputs where the backend needs both. | **Draft** with the transfer-state work. |
-| `RoutedRows` | The rows one routed receive delivered, as `[R, K]` local slot ids (`-1` inactive), optional fp32 routing weights, FP8 scales and per-slot device counts. A view over the connector's receive state. | **Draft**; used only by routed-experts connectors. |
+| `RoutedRows` | The rows one routed receive delivered, as `[R, K]` local slot ids (`-1` inactive) or, for rows grouped per expert, the groups' prefix-sum ends and alignment; optional fp32 routing weights, FP8 scales and per-slot device counts. A view over the connector's receive state. | **Draft**; used only by routed-experts connectors. |
 | `LayerExperts` | One MoE layer's experts, `experts(rows, out)`: writes each row's routing-weighted sum over its active local experts in BF16, on the caller's stream, graph capturable. | **Draft**; used only by routed-experts connectors. |
-| `ExpertsSpec` | What an FFN rank's experts are, for the handshake: expert ids per layer, accepted payload formats, whether FP8 scales must be powers of two, and a kernel descriptor. | **Draft**; used only by routed-experts connectors. |
+| `ExpertsSpec` | What an FFN rank's experts are, for the handshake: expert ids per layer, accepted payload formats, whether FP8 scales must be powers of two, a kernel descriptor, and the row alignment the experts want each expert's group to start at in grouped receives. | **Draft**; used only by routed-experts connectors. |
 | `AFDForwardContextMetadata` | Stage/slice information and a live connector reference used by model execution. | **Draft**; model-facing ownership is unresolved. |
 
 The control-plane codec serializes only plugin-owned primitive data: integer
