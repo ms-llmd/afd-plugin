@@ -28,7 +28,7 @@ from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (  # noq
 )
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config  # noqa: E402
 
-from afd_plugin.connectors.metadata import RoutedRows  # noqa: E402
+from afd_plugin.connectors.metadata import RoutedRows, grouped_starts  # noqa: E402
 from afd_plugin.model_executor.ffn.gpu import routed_experts  # noqa: E402
 from afd_plugin.model_executor.ffn.gpu.routed_experts import (  # noqa: E402
     FFNRoutedExperts,
@@ -224,7 +224,7 @@ FP8_HIDDEN = 256
 class RecordingFP8Experts(CPUExperts):
     """An FP8 block-128 input kernel that records the input it is handed."""
 
-    def apply(self, *, output, hidden_states, a1q_scale, **kwargs):
+    def apply(self, *, output, hidden_states, a1q_scale, **kwargs):  # type: ignore[override]
         self.inputs.append((hidden_states, a1q_scale))
         output.zero_()
 
@@ -269,6 +269,220 @@ def test_fp8_rows_reach_the_kernel_with_row_major_scales(monkeypatch):
     torch.testing.assert_close(scale, mn_major_scale)
 
 
+GROUP_ALIGNMENT = 4
+GROUPED_ROWS = 128  # vLLM's activation kernel takes whole 128-row blocks
+GROUPED_INTERMEDIATE = 128
+FP8 = torch.float8_e4m3fn
+
+
+class FakeDeepGemmExperts(RecordingFP8Experts):
+    """Stands in for vLLM's DeepGEMM experts; ``apply`` must not run."""
+
+
+def _dequant_rows(x, scale):
+    return x.float() * scale.float().repeat_interleave(128, dim=1)
+
+
+def _dequant_blocks(w, scale):
+    return w.float() * scale.repeat_interleave(128, dim=-2).repeat_interleave(
+        128, dim=-1
+    )
+
+
+def _quant_rows(y):
+    """Per-row, per-128-channel FP8 with power-of-two scales, MN-major."""
+    rows, cols = y.shape
+    groups = y.float().view(rows, cols // 128, 128)
+    amax = groups.abs().amax(-1).clamp_min(1e-10)
+    scale = torch.exp2(torch.ceil(torch.log2(amax / 448.0)))
+    q = (groups / scale[..., None]).to(FP8).view(rows, cols)
+    mn_major = torch.empty(cols // 128, rows).t()
+    mn_major.copy_(scale)
+    return q, mn_major
+
+
+class FakeDeepGemmKernels:
+    """CPU versions of vLLM's grouped DeepGEMM GEMM, SiLU-quant and FP8
+    quant with DeepGEMM's prefix-sum layout: a group starts at the previous
+    end rounded up to the alignment; other rows are neither read nor
+    written."""
+
+    def __init__(self):
+        self.gemm_inputs = []
+
+    def gemm(self, a, b, d, group_ends, *, use_psum_layout):
+        assert use_psum_layout
+        self.gemm_inputs.append(a)
+        x = _dequant_rows(*a)
+        starts = grouped_starts(group_ends, GROUP_ALIGNMENT)
+        for slot, (start, end) in enumerate(
+            zip(starts.tolist(), group_ends.tolist(), strict=True)
+        ):
+            if end > start:
+                weight = _dequant_blocks(b[0][slot], b[1][slot])
+                d[start:end] = (x[start:end] @ weight.T).to(d.dtype)
+
+    @staticmethod
+    def silu_mul_quant(
+        *, input, output, use_ue8m0, group_size, expert_ends, expert_alignment
+    ):
+        assert expert_alignment == GROUP_ALIGNMENT and group_size == 128
+        gate, up = input.float().chunk(2, dim=1)
+        q, scale = _quant_rows(torch.nn.functional.silu(gate) * up)
+        output.copy_(q)
+        return output, scale
+
+    @staticmethod
+    def quant(x, group_size, *, column_major_scales, use_ue8m0):
+        assert column_major_scales and group_size == 128
+        return _quant_rows(x)
+
+
+def _fp8_blocks(shape, generator):
+    weight = torch.randn(shape, generator=generator) * 0.1
+    blocks = weight.view(*shape[:-2], shape[-2] // 128, 128, shape[-1] // 128, 128)
+    amax = blocks.abs().amax(dim=(-3, -1)).clamp_min(1e-6)
+    scale = torch.exp2(torch.ceil(torch.log2(amax / 448.0)))
+    q = (blocks / scale[..., :, None, :, None]).to(FP8).view(shape)
+    return q, scale
+
+
+@pytest.fixture
+def grouped_experts(monkeypatch):
+    """A DeepGEMM FP8 layer on SM90 with fp32 scales: reads grouped rows."""
+    kernels = FakeDeepGemmKernels()
+    monkeypatch.setattr(
+        routed_experts, "VALIDATED_EXPERTS", {"deep_gemm": (FakeDeepGemmExperts,)}
+    )
+    monkeypatch.setattr(
+        routed_experts, "_COUNT_CONSUMING_EXPERTS", (FakeDeepGemmExperts,)
+    )
+    monkeypatch.setattr(
+        routed_experts,
+        "get_mk_alignment_for_contiguous_layout",
+        lambda: [GROUP_ALIGNMENT, GROUP_ALIGNMENT],
+    )
+    monkeypatch.setattr(
+        routed_experts.current_platform,
+        "is_device_capability_family",
+        lambda family: family == 90,
+    )
+    fmt = routed_experts.DeepGemmQuantScaleFMT
+    monkeypatch.setattr(fmt, "from_oracle", lambda: fmt.FLOAT32_CEIL_UE8M0)
+    monkeypatch.setattr(routed_experts, "is_deep_gemm_e8m0_used", lambda: True)
+    monkeypatch.setattr(
+        routed_experts, "m_grouped_fp8_gemm_nt_contiguous", kernels.gemm
+    )
+    monkeypatch.setattr(
+        routed_experts,
+        "silu_mul_per_token_group_quant_fp8_colmajor",
+        kernels.silu_mul_quant,
+    )
+    monkeypatch.setattr(routed_experts, "per_token_group_quant_fp8", kernels.quant)
+    generator = torch.Generator().manual_seed(0)
+    w13, w13_scale = _fp8_blocks(
+        (NUM_LOCAL_EXPERTS, 2 * GROUPED_INTERMEDIATE, FP8_HIDDEN), generator
+    )
+    w2, w2_scale = _fp8_blocks(
+        (NUM_LOCAL_EXPERTS, FP8_HIDDEN, GROUPED_INTERMEDIATE), generator
+    )
+    kernel = object.__new__(FakeDeepGemmExperts)
+    kernel.quant_config = SimpleNamespace(
+        quant_dtype=FP8,
+        weight_quant_dtype=FP8,
+        block_shape=[128, 128],
+        per_act_token_quant=False,
+        a1_scale=None,
+        a2_scale=None,
+        w1_scale=w13_scale,
+        w2_scale=w2_scale,
+        gemm1_clamp_limit=None,
+        gemm1_alpha=None,
+        gemm1_beta=None,
+    )
+    kernel.inputs = []
+    layer = _routed_experts(kernel, hidden=FP8_HIDDEN)
+    layer.w13_weight, layer.w2_weight = w13, w2
+    experts = FFNRoutedExperts(_model(layer))
+    experts.reserve(max_rows=GROUPED_ROWS, top_k=1)
+    return experts, kernel, kernels, (w13, w13_scale, w2, w2_scale)
+
+
+@pytest.mark.parametrize("wire", ["fp8", "bf16"])
+def test_grouped_rows_run_in_place_on_vllms_grouped_deepgemm(grouped_experts, wire):
+    """Grouped rows on a DeepGEMM FP8 layer skip ``apply``'s scatter and
+    gather: vLLM's grouped GEMMs read the connector's prefix-sum layout in
+    place, the transport's MN-major FP8 scales go straight in, each row gets
+    its routing weight, and alignment gaps and tail rows stay untouched.
+
+    Why: ``apply``'s permute and gather cost about 20% of FP8 decode and
+    roughly 7x the host time per layer on Qwen3-30B-A3B over DeepEP M2N;
+    a row read from the wrong group or a lost weight changes tokens.
+    """
+    experts, kernel, kernels, (w13, w13_scale, w2, w2_scale) = grouped_experts
+    assert experts.spec.group_alignment == GROUP_ALIGNMENT
+    # Slot 0: rows 0-4, gap 5-7, slot 1: empty at 8, slot 2: rows 8-14,
+    # tail 15-127.
+    group_ends = torch.tensor([5, 8, 15], dtype=torch.int32)
+    live = torch.tensor([*range(0, 5), *range(8, 15)])
+    slot_of = [0] * 5 + [2] * 7
+    x_bf16 = torch.randn(GROUPED_ROWS, FP8_HIDDEN).to(torch.bfloat16)
+    x, x_scale = _quant_rows(x_bf16)
+    weights = torch.rand(GROUPED_ROWS, 1)
+    rows = RoutedRows(
+        x=x if wire == "fp8" else _dequant_rows(x, x_scale).to(torch.bfloat16),
+        x_scale=x_scale if wire == "fp8" else None,
+        topk_ids=None,
+        topk_weights=weights,
+        group_ends=group_ends,
+        group_alignment=GROUP_ALIGNMENT,
+    )
+    out = torch.full((GROUPED_ROWS, FP8_HIDDEN), float("nan"), dtype=torch.bfloat16)
+
+    experts.layer(MOE_LAYER)(rows, out)
+
+    assert kernel.inputs == []  # vLLM's apply (permute + gather) never ran
+    if wire == "fp8":
+        assert kernels.gemm_inputs[0][1] is x_scale  # no row-major copy
+    x32 = _dequant_rows(x, x_scale)
+    w13_32 = _dequant_blocks(w13, w13_scale)
+    w2_32 = _dequant_blocks(w2, w2_scale)
+    reference = torch.stack(
+        [
+            weights[row, 0] * _expert(x32[row], w13_32[slot], w2_32[slot])
+            for row, slot in zip(live.tolist(), slot_of, strict=True)
+        ]
+    )
+    got = out[live].float()
+    assert float((got - reference).norm() / reference.norm()) < 0.05
+    inactive = torch.ones(GROUPED_ROWS, dtype=torch.bool)
+    inactive[live] = False
+    assert out[inactive].isnan().all()
+
+
+def test_grouped_rows_with_another_alignment_take_the_generic_path(grouped_experts):
+    """Rows padded to another alignment than the spec asked for go through
+    vLLM's ``apply`` (which derives the slots), not the in-place GEMM.
+
+    Why: the in-place GEMM reads the groups at the spec's alignment; any other
+    padding would shift every group after the first gap.
+    """
+    experts, kernel, kernels, _ = grouped_experts
+    rows = RoutedRows(
+        x=torch.zeros(GROUPED_ROWS, FP8_HIDDEN).to(FP8),
+        x_scale=torch.ones(GROUPED_ROWS, FP8_HIDDEN // 128),
+        topk_ids=None,
+        topk_weights=None,
+        group_ends=torch.tensor([5, 5, 9], dtype=torch.int32),
+        group_alignment=1,
+    )
+
+    experts.layer(MOE_LAYER)(rows, torch.empty(GROUPED_ROWS, FP8_HIDDEN))
+
+    assert kernels.gemm_inputs == []
+    ((_, _),) = kernel.inputs
+
+
 def test_layer_experts_reject_rows_beyond_the_reservation(cpu_experts):
     """Why: a graph replay must never allocate a kernel workspace."""
     experts, _ = cpu_experts
@@ -292,6 +506,8 @@ def test_spec_reports_local_expert_ids_and_bf16_input(cpu_experts):
     assert experts.spec.payload_formats == frozenset({"bf16"})
     assert experts.spec.fp8_scale_pow2 is False
     assert experts.spec.descriptor[str(MOE_LAYER)]["experts"].endswith("CPUExperts")
+    # Triton reads rows wherever they are: no group padding.
+    assert experts.spec.group_alignment == 1
 
 
 @pytest.mark.parametrize("monolithic", [False, True])

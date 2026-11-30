@@ -14,8 +14,10 @@ from afd_plugin.connectors.metadata import (  # noqa: E402
     AFDControlPayload,
     AFDDPMetadata,
     AFDTransferMetadata,
+    RoutedRows,
     decode_control_payload,
     encode_control_payload,
+    grouped_counts,
     grouped_topk_ids,
     recv_control_payload,
 )
@@ -260,3 +262,40 @@ def test_grouped_topk_ids_maps_rows_to_their_slot_and_tail_rows_to_inactive(
     assert ids.view(-1).tolist() == [0, 0, 2, 2, 2, -1, -1]
     if out is not None:
         assert ids.data_ptr() == out.data_ptr()
+
+
+def test_grouped_topk_ids_marks_alignment_gaps_inactive():
+    """Groups start at the previous end rounded up to the alignment
+    (DeepGEMM's prefix-sum layout): gap rows belong to no slot.
+
+    Why: the transport pads groups for vLLM's grouped DeepGEMM; reading a gap
+    row as the next expert's row would add garbage to a token's output.
+    """
+    # Slot 0: rows 0-2, gap 3, slot 1: rows 4-5, gap 6-7, slot 2: empty
+    # (starts and ends at 8), slot 3: rows 8-8, tail 9-11.
+    group_ends = torch.tensor([3, 6, 8, 9], dtype=torch.int32)
+
+    ids = grouped_topk_ids(group_ends, 12, alignment=4)
+
+    assert ids.view(-1).tolist() == [0, 0, 0, -1, 1, 1, -1, -1, 3, -1, -1, -1]
+    assert grouped_counts(group_ends, 4).tolist() == [3, 2, 0, 1]
+    assert grouped_counts(group_ends).tolist() == [3, 3, 2, 1]
+
+
+def test_routed_rows_need_ids_or_groups():
+    """Grouped rows may omit topk_ids (derived on demand); other rows not."""
+    x = torch.zeros(4, 2)
+    with pytest.raises(ValueError, match="topk_ids or group_ends"):
+        RoutedRows(x=x, x_scale=None, topk_ids=None, topk_weights=None)
+
+    rows = RoutedRows(
+        x=x,
+        x_scale=None,
+        topk_ids=None,
+        topk_weights=None,
+        group_ends=torch.tensor([1, 3], dtype=torch.int32),
+    )
+
+    assert rows.top_k == 1
+    assert rows.route_ids().view(-1).tolist() == [0, 1, 1, -1]
+    assert rows.slot_counts().tolist() == [1, 2]

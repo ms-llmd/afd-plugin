@@ -134,7 +134,6 @@ from afd_plugin.connectors.metadata import (
     ExpertsSpec,
     LayerExperts,
     RoutedRows,
-    grouped_topk_ids,
     recv_control_payload,
     send_control_payload,
 )
@@ -152,9 +151,9 @@ BF16_PAYLOAD = BF16_PAYLOAD_FORMAT
 FP8_PAYLOAD = FP8_BLOCK128_PAYLOAD_FORMAT
 PAYLOAD_FORMATS = (BF16_PAYLOAD, FP8_PAYLOAD)
 FP8_GROUP_SIZE = 128
-# The FFN's experts read each local expert's rows from wherever the previous
-# group ends, so the transport packs the groups without padding.
-EXPERT_ALIGNMENT = 1
+# Row alignment of each local expert's group when the FFN's experts ask for
+# none (ExpertsSpec.group_alignment): groups are packed back to back.
+DEFAULT_EXPERT_ALIGNMENT = 1
 # vLLM's all2all backend on the FFN. The connector already moved the rows, so
 # vLLM's own MoE all-to-all never runs; this backend allocates no buffers and
 # keeps vLLM's DeepEP out of the process.
@@ -687,12 +686,27 @@ def local_model_info(
     }
 
 
+@dataclass(frozen=True)
+class AgreedExperts:
+    """What every rank adopts from the FFN ranks' ``ExpertsSpec``.
+
+    Attributes:
+        fp8_scale_pow2: Attention quantizes the FP8 payload with scales
+            rounded up to powers of two.
+        expert_alignment: Row alignment of each local expert's group in the
+            transport's receive layout.
+    """
+
+    fp8_scale_pow2: bool = False
+    expert_alignment: int = DEFAULT_EXPERT_ALIGNMENT
+
+
 def validate_model_infos(
     infos: list[dict[str, Any] | None],
     layout: DeepEPM2NLayout,
     *,
     payload_format: str,
-) -> bool:
+) -> AgreedExperts:
     """After weights load, check what every rank actually holds.
 
     All ranks must run the same MoE layers (dispatch and combine are
@@ -703,14 +717,15 @@ def validate_model_infos(
     any rank reports.
 
     Returns:
-        Whether the FFN's experts need the FP8 payload's scales rounded up to
-        powers of two; Attention quantizes the payload accordingly.
+        The FP8 scale rounding and the group alignment the FFN's experts ask
+        for; every rank adopts them (Attention quantizes the payload, the
+        transport pads each expert's group).
     """
     reported = [
         (world_rank, info) for world_rank, info in enumerate(infos) if info is not None
     ]
     if not reported:
-        return False
+        return AgreedExperts()
     layer_lists = {str(info["moe_layers"]) for _, info in reported}
     if len(layer_lists) != 1:
         raise RuntimeError(f"ranks disagree on MoE layers: {sorted(layer_lists)}")
@@ -743,10 +758,18 @@ def validate_model_infos(
                 f"{payload_format!r} ({spec['descriptor']})"
             )
         specs.append(spec)
-    kernels = {str((spec["descriptor"], spec["fp8_scale_pow2"])) for spec in specs}
+    kernels = {
+        str((spec["descriptor"], spec["fp8_scale_pow2"], spec["group_alignment"]))
+        for spec in specs
+    }
     if len(kernels) != 1:
         raise RuntimeError(f"FFN ranks run different experts: {sorted(kernels)}")
-    return bool(specs[0]["fp8_scale_pow2"])
+    alignment = int(specs[0]["group_alignment"])
+    if alignment < 1:
+        raise RuntimeError(f"FFN experts ask for group_alignment={alignment}")
+    return AgreedExperts(
+        fp8_scale_pow2=bool(specs[0]["fp8_scale_pow2"]), expert_alignment=alignment
+    )
 
 
 @dataclass(slots=True)
@@ -965,6 +988,9 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
         # Set from the FFN's experts in init_afd_connector; Attention rounds
         # the FP8 payload's scales to powers of two when they need it.
         self.fp8_scale_pow2 = False
+        # Set from the FFN's experts in init_afd_connector: the transport pads
+        # each local expert's group to it, so kernels read the rows in place.
+        self.expert_alignment = DEFAULT_EXPERT_ALIGNMENT
         self.stage_plans: dict[int, StagePlan] = {}
         # FFN side: combine completion per lane, joined by synchronize_lanes.
         self._lane_done: dict[int, torch.cuda.Event] = {}
@@ -1082,9 +1108,11 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
             local_model_info(moe_layer_indices, experts_spec),
             group=self.bootstrap_group,
         )
-        self.fp8_scale_pow2 = validate_model_infos(
+        agreed = validate_model_infos(
             model_infos, self.layout, payload_format=self.config.payload_format
         )
+        self.fp8_scale_pow2 = agreed.fp8_scale_pow2
+        self.expert_alignment = agreed.expert_alignment
         # Never the lanes' bootstrap group: the control plane's close() aborts
         # this group to cancel a pending receive.
         self.group = init_afd_process_group(
@@ -1135,7 +1163,7 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
             hidden_size=self.hidden_size,
             top_k=self.top_k,
             capacity_tokens_per_rank=self.capacity_tokens_per_rank,
-            expert_alignment=EXPERT_ALIGNMENT,
+            expert_alignment=self.expert_alignment,
             use_fp8_payload=self.is_fp8_payload,
             num_sms=self.config.num_sms,
             num_qps=self.config.num_qps,
@@ -1351,14 +1379,20 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
 
         One row per (token, local expert): each Attention rank sends at most
         ``capacity_tokens_per_rank`` tokens, each to at most
-        ``min(top_k, experts_per_rank)`` of this rank's experts.
+        ``min(top_k, experts_per_rank)`` of this rank's experts. The transport
+        pads each expert's group to ``expert_alignment`` and rounds the total
+        up to it.
         """
         self._check_initialized()
         if not self.is_ffn:
             raise RuntimeError("max_received_rows is only available on FFN ranks")
         assert self.capacity_tokens_per_rank is not None
-        routes = min(self.top_k, self.layout.experts_per_rank)
-        return self.attn_size * self.capacity_tokens_per_rank * routes, 1
+        experts = self.layout.experts_per_rank
+        routes = min(self.top_k, experts)
+        rows = self.attn_size * self.capacity_tokens_per_rank * routes
+        alignment = self.expert_alignment
+        rows += (alignment - 1) * experts
+        return -(-rows // alignment) * alignment, 1
 
     def run_experts(
         self, payload: AFDA2FTransferPayload, experts: LayerExperts
@@ -1366,8 +1400,9 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
         """MoE FFN on received rows: top-k weighted local-expert outputs.
 
         The rows arrive grouped per local expert, so each row has one route
-        (``K = 1``); its slot follows from the per-expert prefix sum. Rows
-        past the last group (receive-buffer tail) are inactive.
+        (``K = 1``); its slot follows from the per-expert prefix sum, each
+        group starting at ``expert_alignment``. Alignment gaps and rows past
+        the last group (receive-buffer tail) are inactive.
         """
         self._check_initialized()
         if not self.is_ffn:
@@ -1381,16 +1416,16 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
                 payload.hidden_states.shape, dtype=torch.bfloat16, device=self.device
             )
         num_rows = payload.hidden_states.shape[0]
-        group_ends = state.recv_count_psum
         experts(
             RoutedRows(
                 x=payload.hidden_states,
                 x_scale=state.recv_scale,
-                topk_ids=grouped_topk_ids(group_ends, num_rows),
+                topk_ids=None,
                 topk_weights=state.recv_topk_weights[:num_rows]
                 .float()
                 .view(num_rows, 1),
-                expert_counts=torch.diff(group_ends, prepend=group_ends[:1] * 0),
+                group_ends=state.recv_count_psum,
+                group_alignment=self.expert_alignment,
             ),
             out,
         )

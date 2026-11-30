@@ -1077,12 +1077,14 @@ def _experts_spec(
     payload_formats: tuple[str, ...] = ("bf16",),
     fp8_scale_pow2: bool = False,
     descriptor: dict | None = None,
+    group_alignment: int = 1,
 ) -> ExpertsSpec:
     return ExpertsSpec(
         expert_ids={layer: tuple(expert_ids) for layer in MOE_LAYERS},
         payload_formats=frozenset(payload_formats),
         fp8_scale_pow2=fp8_scale_pow2,
         descriptor=descriptor or TRITON_EXPERTS,
+        group_alignment=group_alignment,
     )
 
 
@@ -1122,18 +1124,35 @@ def test_model_check_accepts_placement_and_reports_fp8_scale_rounding(
         payload_formats=("bf16", "fp8_block128_fp32"), fp8_scale_pow2=fp8_scale_pow2
     )
 
-    assert (
-        validate_model_infos(infos, SMALL_LAYOUT, payload_format=payload_format)
-        is fp8_scale_pow2
-    )
+    agreed = validate_model_infos(infos, SMALL_LAYOUT, payload_format=payload_format)
+
+    assert agreed.fp8_scale_pow2 is fp8_scale_pow2
+    assert agreed.expert_alignment == 1
+
+
+def test_model_check_adopts_the_experts_group_alignment():
+    """FFN experts that read the receive layout in place (vLLM's grouped
+    DeepGEMM) ask for their M alignment; every rank adopts it so the
+    transport pads each expert's group to it.
+
+    Why: DeepGEMM's prefix-sum layout starts each group at an aligned row;
+    a transport packing the groups back to back would feed it shifted rows.
+    """
+    infos = _model_infos(group_alignment=128)
+
+    agreed = validate_model_infos(infos, SMALL_LAYOUT, payload_format="bf16")
+
+    assert agreed.expert_alignment == 128
 
 
 def test_model_check_skips_when_no_rank_reports():
     """Ranks that report nothing (the connector harness) skip the check."""
-    assert (
-        validate_model_infos([None, None, None], SMALL_LAYOUT, payload_format="bf16")
-        is False
+    agreed = validate_model_infos(
+        [None, None, None], SMALL_LAYOUT, payload_format="bf16"
     )
+
+    assert agreed.fp8_scale_pow2 is False
+    assert agreed.expert_alignment == 1
 
 
 @pytest.mark.parametrize(
@@ -1566,10 +1585,51 @@ def test_ffn_experts_see_each_row_with_its_slot_weight_and_slot_counts(monkeypat
     (rows,) = seen
     assert rows.x is payload.hidden_states
     assert rows.x_scale is None
-    assert rows.topk_ids.view(-1).tolist() == [0, 0, 2, 2, 2, -1]
+    assert rows.top_k == 1
+    assert rows.group_ends.tolist() == [2, 2, 5]
+    assert rows.group_alignment == 1
+    assert rows.route_ids().view(-1).tolist() == [0, 0, 2, 2, 2, -1]
     assert rows.topk_weights.view(-1).tolist() == [0.5, 0.25, 1.0, 0.75, 0.125, 9.0]
-    assert rows.expert_counts.tolist() == [2, 0, 3]
+    assert rows.slot_counts().tolist() == [2, 0, 3]
     assert tuple(out.shape) == (6, 4)
+
+
+class _AlignedGroupedRowsLane(_FFNLane):
+    """Groups padded to 4 rows: slot 0 holds rows 0-1, slot 1 none, slot 2
+    rows 4-6; rows 2-3 are alignment gap and row 7 is tail."""
+
+    def worker_receive(self, *, bucket, read_host_counts):
+        return SimpleNamespace(
+            recv_x=torch.randn(8, 4),
+            recv_scale=None,
+            recv_topk_weights=torch.ones(8),
+            recv_count_psum=torch.tensor([2, 4, 7], dtype=torch.int32),
+            recv_counts_host=[],
+            handle=SimpleNamespace(recv_shape=(8, 4)),
+        )
+
+
+def test_ffn_experts_see_aligned_groups_with_gaps_inactive(monkeypatch):
+    """With the experts' group alignment, the experts get the transport's
+    prefix sum and alignment, and the rows in alignment gaps are inactive.
+
+    Why: vLLM's grouped DeepGEMM reads the aligned layout in place; the
+    generic path must still see the gap rows as inactive, not as the next
+    expert's rows.
+    """
+    connector, _, _ = _logged_ffn_connector(monkeypatch, num_lanes=1)
+    connector.expert_alignment = 4
+    connector.lanes = [_AlignedGroupedRowsLane()]
+    seen = []
+
+    connector.run_experts(
+        connector.recv_attn_output(0), lambda rows, out: seen.append(rows)
+    )
+
+    (rows,) = seen
+    assert rows.group_alignment == 4
+    assert rows.route_ids().view(-1).tolist() == [0, 0, -1, -1, 2, 2, 2, -1]
+    assert rows.slot_counts().tolist() == [2, 0, 3]
 
 
 def test_ffn_reports_the_largest_receive_as_one_route_per_row():
@@ -1589,6 +1649,24 @@ def test_ffn_reports_the_largest_receive_as_one_route_per_row():
         3 * 64 * min(M2N_TOP_K, experts_per_rank),
         1,
     )
+
+
+def test_ffn_largest_receive_includes_the_group_alignment_padding():
+    """With aligned groups the transport pads every expert's group and
+    rounds the receive up to the alignment, as afdEP-comm sizes its buffer.
+
+    Why: the experts' workspaces must hold the padded receive, or a full
+    bucket overruns them.
+    """
+    topology = M2NTopology(ffn_size=2, attn_size=3)
+    connector = _connector("ffn", 0, topology)
+    connector._initialized = True
+    connector.capacity_tokens_per_rank = 64
+    connector.expert_alignment = 128
+    experts_per_rank = M2N_NUM_EXPERTS // topology.ffn_size
+    rows = 3 * 64 * min(M2N_TOP_K, experts_per_rank) + 127 * experts_per_rank
+
+    assert connector.max_received_rows == (-(-rows // 128) * 128, 1)
 
 
 def test_keep_alive_records_stream_uses_while_capturing(monkeypatch):
