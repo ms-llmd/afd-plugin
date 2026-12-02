@@ -24,6 +24,12 @@ import pytest
 torch = pytest.importorskip("torch")
 pytest.importorskip("vllm")
 
+from afd_plugin.connectors.gpu.deepep_m2n.experts import (  # noqa: E402
+    expert_row_ranges,
+)
+from afd_plugin.connectors.gpu.deepep_m2n.silu_mul import (  # noqa: E402
+    silu_mul_weighted_bf16,
+)
 from tests.gpu.deepep_m2n_harness import (  # noqa: E402
     CLOSE_FAILED,
     NO_RESULT,
@@ -64,6 +70,12 @@ PEER_EXIT_BUDGET_S = 300
 # stop it: the FFN worker's shutdown joins its receive thread for 5 s.
 CLOSE_BLOCK_S = 1.0
 CLOSE_JOIN_S = 5.0
+# DeepGEMM's contiguous-layout row alignment on SM90, as DeepEP pads with it.
+EXPERT_ALIGNMENT = 128
+# Not a multiple of the kernel's column block, so the column mask is used too.
+SILU_MUL_INTERMEDIATE = 384
+# Value no SiLU-mul output takes here; rows that hold no token must keep it.
+UNTOUCHED = -7.0
 
 
 def _skip_without_gpus(topology: M2NTopology) -> None:
@@ -120,6 +132,53 @@ def test_non_finite_output_fails_the_numerical_checks(bad_value):
             "combine_rel_err",
             rel_err(torch.full_like(expected, bad_value), expected),
         )
+
+
+@pytest.mark.parametrize(
+    ("psum", "num_rows"),
+    [
+        # Gaps after unaligned ends, an empty expert, a full group, a free tail.
+        ([3, 128 + 5, 128 + 5, 3 * 128], 4 * 128 + 64),
+        # Leading empty experts; a non-power-of-two expert count.
+        ([0, 0, 1], 3 * 128),
+    ],
+    ids=["gaps-empty-full-tail", "leading-empty"],
+)
+def test_bf16_silu_mul_writes_only_received_rows(psum, num_rows):
+    """BF16 SiLU-mul with the top-k weight on rows that hold a token, and only there.
+
+    Why: the receive buffer is mostly padding between expert groups. A kernel
+    that drops a received row corrupts that token; one that runs over padding
+    costs as much at one request as at a full batch, which the expert checks
+    in the other cases cannot see.
+    """
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 8:
+        pytest.skip("needs an SM80+ GPU")
+    generator = torch.Generator(device="cuda").manual_seed(0)
+    gate_up = torch.randn(
+        num_rows, 2 * SILU_MUL_INTERMEDIATE, device="cuda", generator=generator
+    ).to(torch.bfloat16)
+    topk_weights = torch.rand(num_rows, device="cuda", generator=generator)
+    recv_count_psum = torch.tensor(psum, dtype=torch.int32, device="cuda")
+    out = torch.full(
+        (num_rows, SILU_MUL_INTERMEDIATE),
+        UNTOUCHED,
+        dtype=torch.bfloat16,
+        device="cuda",
+    )
+
+    silu_mul_weighted_bf16(
+        gate_up, recv_count_psum, topk_weights, EXPERT_ALIGNMENT, out
+    )
+
+    received = torch.zeros(num_rows, dtype=torch.bool, device="cuda")
+    for start, end in expert_row_ranges(recv_count_psum, EXPERT_ALIGNMENT):
+        received[start:end] = True
+    gate, up = gate_up.float().chunk(2, dim=1)
+    # Same fp32 math, one BF16 rounding: default BF16 tolerances.
+    expected = torch.nn.functional.silu(gate) * up * topk_weights[:, None]
+    torch.testing.assert_close(out[received], expected[received].to(torch.bfloat16))
+    assert torch.all(out[~received] == UNTOUCHED)
 
 
 @pytest.mark.parametrize(

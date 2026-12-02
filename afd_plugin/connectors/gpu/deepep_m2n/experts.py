@@ -19,9 +19,10 @@ Payloads:
 Backends:
 
 - ``deepgemm``: FastAFD's path. DeepGEMM grouped GEMMs consume DeepEP's
-  per-expert prefix sum directly (no re-permutation). BF16: GEMM, vLLM
-  ``silu_and_mul``, GEMM, weight multiply. FP8: GEMM, fused SiLU-mul with the
-  top-k weight folded in and FP8 requant (``fp8_quant.py``), GEMM. Requires
+  per-expert prefix sum directly (no re-permutation). BF16: GEMM, SiLU-mul
+  with the top-k weight folded in on the received rows only (``silu_mul.py``),
+  GEMM. FP8: GEMM, fused SiLU-mul with the top-k weight folded in and FP8
+  requant (``fp8_quant.py``), GEMM. Requires
   ``expert_alignment`` equal to the DeepGEMM contiguous-layout M alignment.
 - ``fused_experts``: vLLM's Triton ``fused_experts`` with ``top_k=1`` on the
   valid rows (FP8 inputs and weights are dequantized to BF16 first). Reads the
@@ -33,7 +34,6 @@ from __future__ import annotations
 from typing import Literal
 
 import torch
-import vllm._custom_ops  # noqa: F401  (registers torch.ops._C.silu_and_mul)
 from vllm.model_executor.layers.fused_moe.fused_moe import fused_experts
 
 from afd_plugin.connectors.gpu.deepep_m2n import deepgemm
@@ -42,6 +42,7 @@ from afd_plugin.connectors.gpu.deepep_m2n.fp8_quant import (
     dequantize_fp8_rows,
     silu_mul_fp8_quant,
 )
+from afd_plugin.connectors.gpu.deepep_m2n.silu_mul import silu_mul_weighted_bf16
 from afd_plugin.connectors.metadata import FP8_DTYPE, LocalExpertWeights
 
 ExpertBackend = Literal["deepgemm", "fused_experts"]
@@ -158,12 +159,18 @@ class DeepEPM2NExperts:
         activated = torch.empty(
             (num_rows, intermediate_x2 // 2), dtype=torch.bfloat16, device=recv_x.device
         )
-        torch.ops._C.silu_and_mul(activated, gate_up)
+        # Combine is an unweighted sum, so the top-k weight goes into the second
+        # GEMM's (linear) input, as on the FP8 path.
+        silu_mul_weighted_bf16(
+            gate_up,
+            recv_count_psum,
+            recv_topk_weights,
+            self.expert_alignment,
+            activated,
+        )
         deepgemm.m_grouped_bf16_gemm_nt_psum(
             activated, weights.w2, out, recv_count_psum, expected_m
         )
-        # Combine is an unweighted sum, so apply each row's top-k weight here.
-        out.mul_(recv_topk_weights[:num_rows].to(torch.bfloat16).view(-1, 1))
         return out
 
     def _run_deepgemm_fp8(
