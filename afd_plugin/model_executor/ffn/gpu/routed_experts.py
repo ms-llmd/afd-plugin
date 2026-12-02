@@ -30,6 +30,11 @@ import torch
 from vllm.model_executor.layers.fused_moe.experts.deep_gemm_moe import (
     DeepGemmExperts,
 )
+from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import (
+    HummingExpertsBase,
+    HummingGroupedExperts,
+    HummingIndexedExperts,
+)
 from vllm.model_executor.layers.fused_moe.experts.marlin_moe import MarlinExperts
 from vllm.model_executor.layers.fused_moe.experts.triton_deep_gemm_moe import (
     TritonOrDeepGemmExperts,
@@ -74,6 +79,7 @@ AUTO_MOE_BACKEND: Final = "auto"
 TRITON_MOE_BACKEND: Final = "triton"
 DEEP_GEMM_MOE_BACKEND: Final = "deep_gemm"
 MARLIN_MOE_BACKEND: Final = "marlin"
+HUMMING_MOE_BACKEND: Final = "humming"
 # vLLM experts classes each --moe-backend may build, run here after a GPU
 # parity test. Exact classes: a subclass (e.g. TritonWNA16Experts) is a
 # different kernel.
@@ -81,6 +87,7 @@ VALIDATED_EXPERTS: Final[Mapping[str, tuple[type[FusedMoEExpertsModular], ...]]]
     TRITON_MOE_BACKEND: (TritonExperts,),
     DEEP_GEMM_MOE_BACKEND: (TritonOrDeepGemmExperts, DeepGemmExperts, TritonExperts),
     MARLIN_MOE_BACKEND: (MarlinExperts,),
+    HUMMING_MOE_BACKEND: (HummingGroupedExperts, HummingIndexedExperts),
 }
 # Kernels whose permute takes per-expert device counts instead of counting.
 _COUNT_CONSUMING_EXPERTS: Final = (TritonOrDeepGemmExperts, DeepGemmExperts)
@@ -195,8 +202,10 @@ class _LayerKernel:
     hidden_size: int
     num_local_experts: int
     # [E_local + 1] int32: slot -> slot, and the extra slot E_local -> -1, so
-    # inactive routes read as experts held by another rank.
-    local_map: torch.Tensor
+    # inactive routes read as experts held by another rank. None for Humming,
+    # whose permute takes -1 ids as they are and requires the model's count.
+    local_map: torch.Tensor | None
+    global_num_experts: int
     takes_fp8_input: bool
     takes_expert_counts: bool
     reduce: TopKWeightAndReduce
@@ -217,7 +226,7 @@ class _LayerKernel:
             n,
             k,
             top_k,
-            self.num_local_experts + 1,
+            self.global_num_experts,
             self.num_local_experts,
             None,
             self.activation,
@@ -277,8 +286,13 @@ def _bind_layer(layer_idx: int, routed_experts: RoutedExperts) -> _LayerKernel:
         reduce = TopKWeightAndReduceContiguous()
     num_local_experts = routed_experts.local_num_experts
     device = routed_experts.w13_weight.device
-    local_map = torch.arange(num_local_experts + 1, dtype=torch.int32, device=device)
-    local_map[num_local_experts] = -1
+    if isinstance(fused_experts, HummingExpertsBase):
+        local_map = None
+        global_num_experts = moe_config.num_experts
+    else:
+        global_num_experts = num_local_experts + 1
+        local_map = torch.arange(global_num_experts, dtype=torch.int32, device=device)
+        local_map[num_local_experts:] = -1
     return _LayerKernel(
         fused_experts=fused_experts,
         w1=triton_weight(routed_experts, "w13_weight"),
@@ -287,6 +301,7 @@ def _bind_layer(layer_idx: int, routed_experts: RoutedExperts) -> _LayerKernel:
         hidden_size=moe_config.hidden_dim,
         num_local_experts=num_local_experts,
         local_map=local_map,
+        global_num_experts=global_num_experts,
         takes_fp8_input=_takes_fp8_block128_input(fused_experts),
         takes_expert_counts=isinstance(fused_experts, _COUNT_CONSUMING_EXPERTS),
         reduce=reduce,
@@ -425,7 +440,8 @@ class FFNRoutedExperts:
         # the "expert on another rank" case every EP-capable kernel skips.
         topk_ids = self._topk_ids[: num_rows * top_k].view(num_rows, top_k)
         topk_ids.copy_(rows.topk_ids)
-        topk_ids.masked_fill_(topk_ids < 0, kernel.num_local_experts)
+        if kernel.local_map is not None:
+            topk_ids.masked_fill_(topk_ids < 0, kernel.num_local_experts)
         topk_weights = (
             rows.topk_weights
             if rows.topk_weights is not None
@@ -447,7 +463,7 @@ class FFNRoutedExperts:
                 rows.x,
                 topk_weights,
                 topk_ids,
-                kernel.num_local_experts + 1,
+                kernel.global_num_experts,
                 kernel.local_map,
                 False,
                 fused_experts.quant_config,
@@ -475,7 +491,7 @@ class FFNRoutedExperts:
             topk_weights=topk_weights,
             topk_ids=topk_ids,
             activation=kernel.activation,
-            global_num_experts=kernel.num_local_experts + 1,
+            global_num_experts=kernel.global_num_experts,
             expert_map=kernel.local_map,
             a1q_scale=x_scale,
             a2_scale=fused_experts.a2_scale,
