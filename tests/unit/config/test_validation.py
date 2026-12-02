@@ -294,14 +294,20 @@ def test_routed_transport_preserves_runner_and_gate_policy(
         pytest.param("Qwen3MoeForCausalLM", True, id="qwen3-moe"),
         # Runners validate the wrapped model's AFD-prefixed architecture.
         pytest.param("AFDQwen3MoeForCausalLM", True, id="afd-qwen3-moe"),
+        pytest.param("Qwen3MoeRoutedExperts", True, id="qwen3-moe-routed"),
+        pytest.param("AFDQwen3MoeRoutedExperts", True, id="afd-qwen3-moe-routed"),
         pytest.param("DeepseekV2ForCausalLM", True, id="deepseek-v2"),
         pytest.param("AFDDeepseekV2ForCausalLM", True, id="afd-deepseek-v2"),
+        pytest.param("DeepseekV2RoutedExperts", True, id="deepseek-v2-routed"),
+        pytest.param("AFDDeepseekV2RoutedExperts", True, id="afd-deepseek-v2-routed"),
         pytest.param("DeepseekV3ForCausalLM", False, id="deepseek-v3"),
         pytest.param("AFDDeepseekV3ForCausalLM", False, id="afd-deepseek-v3"),
         pytest.param("Qwen3_5MoeForConditionalGeneration", True, id="qwen3-5-moe"),
         pytest.param(
             "AFDQwen3_5MoeForConditionalGeneration", True, id="afd-qwen3-5-moe"
         ),
+        pytest.param("DeepseekV4ForCausalLM", True, id="deepseek-v4"),
+        pytest.param("AFDDeepseekV4ForCausalLM", True, id="afd-deepseek-v4"),
     ],
 )
 def test_routed_transport_requires_model_that_routes_on_attention(

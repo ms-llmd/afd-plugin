@@ -177,16 +177,18 @@ F, `--backend gpu-deepep-m2n`, under `ffn_faas/platforms/gpu/`:
 - `GPUFFNEnvironment` selects the GPU, preflights afdEP and DeepGEMM, builds
   the F-only `VllmConfig` with `EngineArgs.from_cli_args` (`external_launcher`,
   DP = F ranks, TP 1, EP), selects
-  the FFN-only routed-experts architecture, pins vLLM's MoE backend to Triton
+  the FFN model (below), pins vLLM's MoE backend to Triton
   before any FusedMoE is built, and creates the F-only world through vLLM's
   `init_worker_distributed_environment`.
-- The AFD model registry selects the FFN model, as on the Worker path: the
-  FFN-only shell when the architecture has one, otherwise its role-aware AFD
-  model. `AFDQwen3MoeRoutedExperts` keeps only `model.layers.<i>.mlp`
-  (native `Qwen3MoeSparseMoeBlock`) and loads through vLLM's
-  `DefaultModelLoader`, so the EP weight filter, FusedMoE expert loading and
-  strict loaded-weights check run unchanged; the embedding, final norm and LM
-  head are not allocated. Qwen3.5/3.6 has no shell, so F loads
+- The AFD model registry selects the FFN model, as on the Worker path. Qwen3-MoE
+  and DeepSeek-V2 use the shared `AFDFFNExpertsModel` FFN-only shell
+  (`AFDQwen3MoeRoutedExperts` and `AFDDeepseekV2RoutedExperts`) for both
+  standalone `ffn_faas` and the DeepEP M2N `AFDFFNWorker` path. Each shell
+  builds only the MoE layers' native sparse blocks at `model.layers.<i>.mlp`
+  (leaving dense layers empty and omitting shared experts, embedding, final
+  norm, and LM head) and loads through vLLM's `DefaultModelLoader`, so the EP
+  weight filter, FusedMoE expert loading, and strict loaded-weights check run
+  unchanged. Qwen3.5/3.6 has no shell, so F loads
   `AFDQwen3_5MoeForConditionalGeneration`, whose FFN role builds each layer's
   native MoE block and no embedding, norms or LM head.
 - `DeepEPM2NFFNBackend` constructs `GPUFFNRoutedExpertsModelRunner`, loads the
@@ -231,8 +233,8 @@ This matrix records the GPU deployments that `main` runs and which of them
 already have a standalone FFN service case. It is the baseline for
 [RFC #641](https://github.com/vllm-project/afd-plugin/issues/641). It covers
 every recipe under `recipe/gpu/**` (not the shared launcher in `common/`) and
-every GPU case in `tests/e2e/models/*/cases.py` at `0ec9ce6d`: 25 recipes,
-48 single-deployment cases and 10 multi-pod cases. Each recipe and case
+every GPU case in `tests/e2e/models/*/cases.py`: 25 recipes,
+52 single-deployment cases and 10 multi-pod cases. Each recipe and case
 appears in exactly one row.
 A row is connector × model × layout, with one column per mode; graph means
 `FULL_DECODE_ONLY` CUDA graphs. NPU is out of scope.
@@ -259,8 +261,8 @@ table marks service cases.
 | Qwen3-30B-A3B | 2 pods: 2A0F,0A2F and 1A1F,1A1F | W | W | W | `afd-deepep-m2n-{eager,graph,graph-dbo}-2a2f-2pod-{role-split,interleaved}` |
 | Qwen3-235B-A22B-FP8 | 2A2F | F | F | F | `2a2f_{eager,graph,dbo}_dp2tp1.sh` |
 | Qwen3-235B-A22B-FP8 | 2 pods: 4A1F,4A1F | – | – | F | `multipod_4a1f_4a1f_dbo.sh` |
-| DeepSeek-V2-Lite | 2A2F | W | W | W | `afd-deepep-m2n-{eager,graph,graph-dbo}-2a2f`, `2a2f_{eager,graph,graph_dbo}_dp2tp1.sh` |
-| DeepSeek-V2-Lite | 2A2F, Attention TP2 | W | W | – | `afd-deepep-m2n-{eager,graph}-tp2-2a2f`, `2a2f_eager_dp1tp2.sh` |
+| DeepSeek-V2-Lite | 2A2F | S | S | S | `afd-deepep-m2n-{eager,graph,graph-dbo}-2a2f`, `afd-deepep-m2n-faas-{eager,graph,graph-dbo}-2a2f`, `2a2f_{eager,graph,graph_dbo}_dp2tp1.sh` |
+| DeepSeek-V2-Lite | 2A2F, Attention TP2 | W | S | – | `afd-deepep-m2n-{eager,graph}-tp2-2a2f`, `afd-deepep-m2n-faas-graph-tp2-2a2f`, `2a2f_eager_dp1tp2.sh` |
 | Qwen3.6-35B-A3B | 2A2F | S | S | – | `afd-deepep-m2n-{eager,graph}-2a2f`, `afd-deepep-m2n-faas-{eager,graph}-2a2f` |
 | Qwen3.6-35B-A3B | 2A2F, Attention TP2 | – | S | – | `afd-deepep-m2n-graph-tp2-2a2f`, `afd-deepep-m2n-faas-graph-tp2-2a2f` |
 
@@ -310,6 +312,9 @@ Runs without AFD, kept as references. `vanilla_tp4.sh` adds DBO with
 - **DeepSeek-V3/V3.2 and GLM-MoE-DSA.** Both are registered, but neither has a
   GPU recipe or E2E case, and DeepEP M2N refuses them at startup (they are not
   in `ATTENTION_ROUTING_MODEL_ARCHITECTURES`).
+- **DeepSeek-V4 over DeepEP M2N.** Validation admits it and Attention routes
+  it, but the FFN refuses V4's experts at load (MXFP4 weights, SwiGLU clamp),
+  so Attention fails at the handshake timeout. No recipe or case runs it.
 
 ## Initialization and empty KV cache
 
@@ -543,9 +548,11 @@ each MoE layer and stage, in Attention's order, it receives the routed rows,
 runs `connector.run_experts()`, and sends the weighted rows back; at the end
 of the step it calls `connector.synchronize_lanes()`. vLLM's MoE forward never
 runs on this runner. FFN runs only routed experts: models that support dense
-layers or shared experts over DeepEP M2N (DeepSeek-V2, Qwen3.5/3.6) execute them
-on Attention, while Qwen3 MoE rejects models with dense layers or shared
-experts.
+layers or shared experts over DeepEP M2N (DeepSeek-V2, Qwen3.5/3.6,
+DeepSeek-V4) execute them on Attention, while Qwen3 MoE rejects models with
+dense layers or shared experts. The executor runs SiLU-and-mul without a
+clamp, so the runner refuses experts that set `swiglu_limit`, such as
+DeepSeek-V4's, at load.
 
 ## Role-aware model loading
 

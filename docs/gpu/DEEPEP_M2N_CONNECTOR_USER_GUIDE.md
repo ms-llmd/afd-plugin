@@ -31,6 +31,9 @@ Supported models:
   them, with replicated weights, on the token slice it dispatches.
 - Qwen3.5/Qwen3.6 MoE (`Qwen3_5MoeForConditionalGeneration`), text-only with
   `--language-model-only` and without DBO. Attention runs the shared expert.
+- DeepSeek-V4 (`DeepseekV4ForCausalLM`), Attention side only, at Attention
+  TP 1. Attention runs the gate and the shared experts; the FFN rejects V4's
+  MXFP4 experts and SwiGLU clamp at startup.
 
 DeepSeek-V3 and GLM-DSA are rejected with this connector.
 
@@ -355,8 +358,8 @@ Send API traffic only to the Attention server. For eager, DBO, Attention TP
 and FP8 examples, see the
 [DeepEP M2N recipes](../../recipe/gpu/DeepEPM2NAFDConnector/README.md).
 
-For BF16 Qwen3-30B-A3B and text-only Qwen3.6-35B-A3B, the FFN side can
-instead run as the standalone FFN service
+For BF16 Qwen3-30B-A3B, DeepSeek-V2-Lite and text-only Qwen3.6-35B-A3B, the
+FFN side can instead run as the standalone FFN service
 (`torchrun -m afd_plugin.ffn_faas serve --backend gpu-deepep-m2n`), which
 constructs no vLLM Worker; see the
 [standalone GPU FFN service guide](STANDALONE_FFN_SERVICE.md).

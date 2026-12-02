@@ -288,7 +288,8 @@ class AFDRemoteMoERunner(MoERunner):
     the model's gate (``compute_gate_on_attention``), it applies the gate as
     native ``MoERunner._forward_impl`` does, ignoring its ``router_logits``
     argument, and sends the logits with the hidden states; the FFN role runs
-    its external-router experts.
+    its external-router experts. The runner sends ``input_ids`` when the
+    native block passes them.
     """
 
     def __init__(
@@ -329,15 +330,15 @@ class AFDRemoteMoERunner(MoERunner):
         input_ids: torch.Tensor | None = None,
         shared_experts_input: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        if input_ids is not None:
-            raise NotImplementedError(
-                "experts-boundary input_ids transport is not implemented",
-            )
         if shared_experts_input is not None:
             raise NotImplementedError(
                 "Attention remote MoE has no local shared experts",
             )
         send_kwargs: dict[str, torch.Tensor] = {}
+        if input_ids is not None:
+            # A hash-routed model (DeepSeek V4): the FFN role's router needs
+            # the token ids.
+            send_kwargs["input_ids"] = input_ids
         if self.gate is not None:
             router_logits, _ = self.gate(hidden_states)
             send_kwargs["router_logits"] = router_logits
@@ -406,9 +407,11 @@ def build_expert(
     ):
         raise ValueError("routed_scaling_factor must be finite")
     # A parameter-free container: no local quantized weights, transforms or
-    # EPLB, and unit TP/DP/PCP sizes, so no expert sharding. vLLM's runner
-    # scales the combined routed output, as native; the P2P runner returns the
-    # FFN output, which the FFN role has already scaled.
+    # EPLB, and unit TP/DP/PCP sizes, so no expert sharding. By default vLLM's
+    # runner scales the combined routed output, as native DeepSeek-V2 does; a
+    # model whose native block scales the top-k weights in the router passes
+    # apply_routed_scale_to_output=False. The P2P runner returns the FFN
+    # output, which the FFN role has already scaled.
     factory_kwargs: dict[str, Any] = {
         "gate": gate,
         "quant_config": None,
@@ -418,7 +421,9 @@ def build_expert(
         "routed_output_transform": None,
         "n_shared_experts": None,
         "fuse_shared_experts": False,
-        "apply_routed_scale_to_output": True,
+        "apply_routed_scale_to_output": moe_kwargs.pop(
+            "apply_routed_scale_to_output", True
+        ),
         "enable_eplb": False,
         "num_redundant_experts": 0,
         "is_sequence_parallel": False,

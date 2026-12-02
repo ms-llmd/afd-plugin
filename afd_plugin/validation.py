@@ -55,7 +55,9 @@ ATTENTION_ROUTING_MODEL_ARCHITECTURES: Final[tuple[str, ...]] = (
     "Qwen3MoeForCausalLM",
     "Qwen3MoeRoutedExperts",
     "DeepseekV2ForCausalLM",
+    "DeepseekV2RoutedExperts",
     "Qwen3_5MoeForConditionalGeneration",
+    "DeepseekV4ForCausalLM",
 )
 
 
@@ -162,7 +164,8 @@ def validate_gpu_model_runner_v2_config(
     # on Attention, so it requires the gate there, and a model whose Attention
     # side sends the top-k. Workers validate before the connector joins the AFD
     # world, so both roles fail before any collective instead of one role
-    # timing out.
+    # timing out. DeepSeek-V4 is an exception for now: the FFN refuses its
+    # experts at load, and Attention fails at the handshake timeout.
     if afd_config.connector in DEEPEP_M2N_CONNECTORS:
         if expected_role == "ffn" and parallel.tensor_parallel_size != 1:
             raise RuntimeError(
