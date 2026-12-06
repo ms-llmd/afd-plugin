@@ -57,6 +57,13 @@ The native vLLM control on the same node is
   `LD_LIBRARY_PATH` to it as the connector recipes README shows. (The
   v0.32.0 image shipped 2.29.7, which lacks the NCCL GIN request API and
   needed `nvidia-nccl-cu13==2.30.7`.)
+- HiSparse runs on the Attention role only, with or without DBO and MTP. Pass
+  it through `ATTN_ARGS`, with an explicit KV cache size: on vLLM 0.34.0 the
+  automatic KV cache sizing warmup fails with HiSparse.
+
+  ```bash
+  ATTN_ARGS='--kv-cache-memory-bytes=34359738368 --kv-transfer-config={"kv_connector":"HiSparseConnector","kv_role":"kv_both","kv_connector_extra_config":{"host_pool_gib":32}}'
+  ```
 
 ## Limitations
 

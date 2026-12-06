@@ -230,6 +230,22 @@ def _use_installed_patch(binding, symbol, marker_name, install):
             id="fullgraph-replay",
         ),
         pytest.param(
+            "vllm.v1.hisparse.runtime",
+            "HiSparseRuntime",
+            "_step_rows",
+            "gpu_hisparse_dbo",
+            None,
+            id="hisparse-swap-rows",
+        ),
+        pytest.param(
+            "vllm.v1.worker.gpu.kv_connector",
+            "KVConnector",
+            "finish_forward",
+            None,
+            "hisparse-step-finish",
+            id="hisparse-step-finish",
+        ),
+        pytest.param(
             "vllm.v1.worker.gpu.spec_decode.dflash.cudagraph",
             None,
             "_prepare_dflash_inputs_to_capture",
@@ -341,8 +357,9 @@ def test_patch_preserves_upstream_signature(
     ):
         pytest.skip("Async DP overrides apply only to the pinned Ascend runtime")
     if on_ascend and (
-        adapter_module == "gpu_mrv2_ubatching"
-        or scope_name in {"fullgraph-replay", "v4-workspace-slot"}
+        adapter_module in {"gpu_mrv2_ubatching", "gpu_hisparse_dbo"}
+        or scope_name
+        in {"fullgraph-replay", "v4-workspace-slot", "hisparse-step-finish"}
     ):
         pytest.skip("CUDA overrides apply only to the pinned GPU runtime")
     # Ascend's platform module replaces TYPE_CHECKING-only config names with
@@ -421,6 +438,11 @@ def test_patch_preserves_upstream_signature(
         native_class = getattr(target, owner)
         binding = native_class.__new__(native_class)
         scope = adapter._use_flashmla_workspace_slot(binding, 0)
+    elif scope_name == "hisparse-step-finish":
+        from afd_plugin.compat.patches import gpu_hisparse_dbo as adapter
+
+        binding = getattr(target, owner)()
+        scope = adapter.use_hisparse_step_metadata(binding, [], {})
     elif scope_name in {"ubatch-prepare", "fullgraph-replay", "npu-fullgraph-replay"}:
         if scope_name == "npu-fullgraph-replay":
             from afd_plugin.v1.worker.npu import attention_model_runner_v2 as adapter

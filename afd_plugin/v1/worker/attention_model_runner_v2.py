@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from types import MethodType
 from typing import TYPE_CHECKING
 
@@ -113,6 +113,7 @@ def _use_afd_ubatch_preparation(
         yield
         return
     model_preparation: AbstractContextManager[None] = nullcontext()
+    uses_hisparse = False
     if (
         runner.vllm_config.model_config.hf_config.model_type == "deepseek_v4"
         and runner.device.type == "cuda"
@@ -132,7 +133,8 @@ def _use_afd_ubatch_preparation(
         )
 
         model_preparation = use_dsa_indexer_sm_budget(ubatch_runner)
-    with model_preparation:
+        uses_hisparse = runner.vllm_config.attention_config.hisparse_config is not None
+    with model_preparation, ExitStack() as step_scope:
         state = vars(ubatch_runner)
         had_override = "prepare" in state
         previous_override = state.get("prepare")
@@ -168,6 +170,20 @@ def _use_afd_ubatch_preparation(
             runner.install_mrv2_ubatch_metadata(
                 prepared.slices, prepared.forward_contexts, input_batch.num_tokens
             )
+            if uses_hisparse and event_tracker is None:
+                # GPU-only backend import must not extend the shared NPU boundary.
+                from afd_plugin.compat.patches.gpu_hisparse_dbo import (
+                    use_hisparse_step_metadata,
+                )
+
+                # Held until the step's connector finish, after the forward.
+                step_scope.enter_context(
+                    use_hisparse_step_metadata(
+                        runner.kv_connector,
+                        prepared.forward_contexts,
+                        runner.compilation_config.static_forward_context,
+                    )
+                )
             if runner.connector.control_plane is not None:
                 runner.send_dp_metadata(None, prepared.slices)
             return prepared
