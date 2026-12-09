@@ -15,10 +15,11 @@ overwrites the first one's rows. Native vLLM 0.34 DBO has the same gap.
 ``install_hisparse_ubatch_state`` keeps the native runtimes, handles and
 index groups and makes their attributes resolve per micro-batch. Per-forward
 state gets one value per micro-batch, next to the native one of the step
-thread. Rank-wide buffers resolve to the calling micro-batch's rows, at its
+thread; a step-thread write also drops the micro-batches' values, so a reset
+between steps leaves none behind. Rank-wide buffers resolve to the calling micro-batch's rows, at its
 token or request offset in the parent batch; these are views, so the residency
 kernel on the side stream needs no extra GPU work to wait for. Native forward
-code is not copied, apart from the swap-row allocation.
+code is not copied, apart from the swap-row allocation and the swap reset.
 
 ``use_hisparse_step_metadata`` gives the connector the whole step's view that
 host mirroring needs: MRV2 hands it no attention metadata on a micro-batched
@@ -86,7 +87,8 @@ class _PerUBatch:
     """An attribute with one value per micro-batch.
 
     The step thread prepares and finishes the whole step around the
-    micro-batches and keeps the native instance attribute.
+    micro-batches and keeps the native instance attribute. Its writes drop the
+    micro-batches' values: they belong to a forward that has ended.
     """
 
     def __init__(self, name: str, default: object) -> None:
@@ -104,6 +106,7 @@ class _PerUBatch:
     def __set__(self, obj: object, value: object) -> None:
         if not dbo_enabled():
             vars(obj)[self.name] = value
+            vars(obj).pop(f"{_PER_UBATCH_PREFIX}{self.name}", None)
             return
         values = vars(obj).setdefault(f"{_PER_UBATCH_PREFIX}{self.name}", {})
         values[dbo_current_ubatch_id()] = value
@@ -159,6 +162,19 @@ def _step_rows(self, num_tokens: int) -> slice:
     return slice(start, stop)
 
 
+# Patch reason: native begin_forward resets the swap step only, so a swap a
+# micro-batch staged and never consumed would be taken for the next forward's.
+# Patch functionality: reset the whole swap state of the calling forward.
+# Signature: matches HiSparseRuntime.begin_forward in
+# vllm/v1/hisparse/runtime.py at vLLM v0.34.0
+# 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca.
+def begin_forward(self) -> None:
+    self._swap_step = 0
+    # ### PATCH START: reset the staged flag with the step.
+    self._swap_staged = False
+    # ### PATCH END: reset the staged flag with the step.
+
+
 def install_hisparse_ubatch_state() -> None:
     """Make native HiSparse state resolve per DBO micro-batch.
 
@@ -181,6 +197,7 @@ def install_hisparse_ubatch_state() -> None:
     for name in ("physical_topk_indices", "valid_topk_counts"):
         setattr(HiSparseMLAIndexGroup, name, _UBatchRows(name))
     HiSparseRuntime._step_rows = _step_rows
+    HiSparseRuntime.begin_forward = begin_forward
 
 
 @dataclass(frozen=True)

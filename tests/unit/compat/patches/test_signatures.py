@@ -238,6 +238,14 @@ def _use_installed_patch(binding, symbol, marker_name, install):
             id="hisparse-swap-rows",
         ),
         pytest.param(
+            "vllm.v1.hisparse.runtime",
+            "HiSparseRuntime",
+            "begin_forward",
+            "gpu_hisparse_dbo",
+            None,
+            id="hisparse-begin-forward",
+        ),
+        pytest.param(
             "vllm.v1.worker.gpu.kv_connector",
             "KVConnector",
             "finish_forward",

@@ -98,6 +98,10 @@ def test_micro_batches_keep_their_own_forward_state(run_as):
     assert handle.submit_layer_mirror is submit_layer_mirror
     assert handle.num_actual_tokens == 0
     assert handle.slot_mapping.tolist() == [10, 11, 12, 13]
+    # A reset from the step thread leaves no micro-batch state behind.
+    handle.num_actual_tokens = 0
+    run_as(0)
+    assert handle.num_actual_tokens == 0
 
 
 def test_micro_batch_reads_rank_tables_from_its_first_row(run_as):
@@ -116,7 +120,10 @@ def test_micro_batch_reads_rank_tables_from_its_first_row(run_as):
     assert runtime.hot_block_table.tolist() == [[2], [3]]
     # Swap rows are the micro-batch's token rows of the parent batch.
     assert runtime._step_rows(1) == slice(3, 4)
+    # A new forward does not inherit a swap the previous one left staged.
+    runtime._swap_staged = True
     runtime.begin_forward()
+    assert not runtime._swap_staged
     with pytest.raises(ValueError, match="swap rows exceed"):
         runtime._step_rows(2)
 
