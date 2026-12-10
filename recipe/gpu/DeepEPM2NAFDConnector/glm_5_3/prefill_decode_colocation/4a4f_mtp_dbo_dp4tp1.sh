@@ -3,7 +3,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
 #
 # GLM-5.3 MXFP4xFP8 on DeepEPM2NAFDConnector, 4A4F with MTP and DBO (two
-# micro-batches) on one 8-GPU node: FFN DP4 x TP1 (Marlin MXFP4 experts) and
+# micro-batches) on one 8-GPU node: FFN DP4 x TP1 (Humming MXFP4 experts) and
 # Attention DP4 x TP1. The MTP draft runs on the Attention ranks only
 # (NUM_SPECULATIVE_TOKENS, default 3). MODE is graph (default) or eager.
 # Settings and running in a pod: recipe/gpu/common/README.md
@@ -13,9 +13,10 @@ AFD_CONNECTOR=${AFD_CONNECTOR:-DeepEPM2NAFDConnector}
 LAYOUT=${LAYOUT:-4A4F}
 MODEL_PATH=${MODEL_PATH:-/path/model_weights/GLM-5.3-MXFP4xFP8}
 FFN_LAUNCH=${FFN_LAUNCH:-worker}   # the FFN service is not validated for GLM-5.x
-# MXFP4 experts on the BF16 payload: the FFN runs vLLM's W4A16 Marlin experts
-# kernel. A --moe-backend in FFN_ARGS overrides it.
-FFN_ARGS="--moe-backend marlin ${FFN_ARGS:-}"
+# MXFP4 experts on vLLM's Humming experts kernel, W4A8 with the checkpoint's
+# block-128 FP8 activations, so the payload is FP8. A --moe-backend in
+# FFN_ARGS overrides it.
+FFN_ARGS="--moe-backend humming ${FFN_ARGS:-}"
 MODE=${MODE:-graph}
 # Decode steps carry 1 + NUM_SPECULATIVE_TOKENS tokens per request.
 CUDAGRAPH_CAPTURE_SIZES=${CUDAGRAPH_CAPTURE_SIZES:-4,8,16,32,64,96,128,192,256}

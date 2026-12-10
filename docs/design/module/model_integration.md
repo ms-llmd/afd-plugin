@@ -325,8 +325,9 @@ steps split on request boundaries, and under DBO draft prefill runs on the
 draft's own builders, because a micro-batched target forward never writes
 the target's full-batch buffers. The FFN runs the modular experts kernel vLLM
 builds for its `--moe-backend`: MXFP4 routed experts, including
-compressed-tensors W4A8 MXFP4, use `marlin` (W4A16) on the BF16 payload, and
-block-128 FP8 experts use `deep_gemm` with the FP8 payload.
+compressed-tensors W4A8 MXFP4, use `humming` (W4A8 on the checkpoint's block-128
+FP8 activations, so the payload is FP8), and block-128 FP8 experts use
+`deep_gemm`, which also takes the FP8 payload.
 
 ### DeepSeek V4 CUDA boundary
 

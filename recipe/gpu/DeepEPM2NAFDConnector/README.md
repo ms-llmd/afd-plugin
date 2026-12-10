@@ -24,7 +24,7 @@ lists its exact filenames and defaults.
 ```text
 .
 ├── deepseek_v2_lite/       # BF16 payload
-├── glm_5_3/                # MXFP4 experts on Marlin (BF16 payload) or FP8 payload
+├── glm_5_3/                # MXFP4 experts on Humming or FP8 on DeepGEMM, FP8 payload
 ├── qwen3_30b_a3b/          # BF16 payload
 └── qwen3_235b_a22b_fp8/    # FP8 payload (fp8_block128_fp32)
 ```

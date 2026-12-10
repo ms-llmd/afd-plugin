@@ -6,13 +6,13 @@
 # parallelism. It is the control for
 # recipe/gpu/DeepEPM2NAFDConnector/glm_5_3/prefill_decode_colocation/4a4f_*.sh:
 # same checkpoint, KV cache dtype, batch limits and, for MXFP4 experts, the
-# same Marlin kernel the M2N FFN runs.
+# same Humming kernel the M2N FFN runs.
 #
 # Every knob is an environment variable:
 #
 #   MODEL_PATH              weights dir or HF id (/path/model_weights/GLM-5.3-MXFP4xFP8)
 #   MODE                    graph | eager (graph: FULL_DECODE_ONLY CUDA graphs)
-#   MOE_BACKEND             vLLM --moe-backend (marlin; use auto for FP8 experts)
+#   MOE_BACKEND             vLLM --moe-backend (humming; use auto for FP8 experts)
 #   CUDAGRAPH_CAPTURE_SIZES decode graph sizes (1,2,4,8,16,24,32,48,64)
 #   HOST / PORT             HTTP bind address and port (127.0.0.1 / 18000)
 #   EXTRA_ARGS              extra `vllm serve` arguments (empty)
@@ -21,7 +21,7 @@ set -euo pipefail
 
 MODEL_PATH=${MODEL_PATH:-/path/model_weights/GLM-5.3-MXFP4xFP8}
 MODE=${MODE:-eager}
-MOE_BACKEND=${MOE_BACKEND:-marlin}
+MOE_BACKEND=${MOE_BACKEND:-humming}
 CUDAGRAPH_CAPTURE_SIZES=${CUDAGRAPH_CAPTURE_SIZES:-1,2,4,8,16,24,32,48,64}
 HOST=${HOST:-127.0.0.1}
 PORT=${PORT:-18000}
