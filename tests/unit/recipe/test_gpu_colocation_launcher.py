@@ -38,6 +38,7 @@ BF16_M2N_RECIPES = launcher_recipes(
 )
 WORKER_RECIPES = launcher_recipes(
     f"DeepEPM2NAFDConnector/qwen3_235b_a22b_fp8/{STAGE}/*.sh",
+    f"DeepEPM2NAFDConnector/glm_5_3/{STAGE}/*.sh",
     f"P2pNcclAFDConnector/*/{STAGE}/*.sh",
 )
 QWEN3_GRAPH = M2N / "qwen3_30b_a3b" / STAGE / "2a2f_graph_dp2tp1.sh"
