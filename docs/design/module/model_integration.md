@@ -31,6 +31,7 @@ upstream_refs:
   - "NPU target: vLLM 0.34.0 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca"
   - "NPU DeepSeek V4.1: vLLM-Ascend 7dcdb690caf879a17ab07382880d5773f5202e20"
   - "vLLM vllm.model_executor.models.deepseek_v2"
+  - "vLLM vllm.models.deepseek_v32.nvidia.model"
   - "vLLM vllm.model_executor.models.qwen3_moe"
   - "vLLM vllm.model_executor.layers.fused_moe (FusedMoEFactory, MoERunner, RoutedExperts)"
   - "vLLM vllm.forward_context.ForwardContext"
@@ -179,6 +180,7 @@ router payload.
 | Registration map | [`afd_plugin/__init__.py`](../../../afd_plugin/__init__.py) | [`test_package.py`](../../../tests/unit/package/test_package.py) |
 | Runner hook contract | [`model_utils.py`](../../../afd_plugin/model_executor/models/model_utils.py) | [`test_model_utils.py`](../../../tests/unit/model_executor/models/test_model_utils.py), Qwen3.5 wrapper forwarding in [`test_qwen3_5_contract.py`](../../../tests/unit/model_executor/models/test_qwen3_5_contract.py), Ascend V4 receive mode in [NPU model role tests](../../../tests/unit/model_executor/models/npu/test_deepseek_v4.py) and [`test_npu_runtime.py`](../../../tests/unit/v1/worker/test_npu_runtime.py) |
 | Role-aware model and weight loading | [`deepseek_v2.py`](../../../afd_plugin/model_executor/models/deepseek_v2.py), [`_weight_utils.py`](../../../afd_plugin/model_executor/models/_weight_utils.py) | [`test_deepseek_v2_construction.py`](../../../tests/unit/model_executor/models/test_deepseek_v2_construction.py), [`test_weight_utils.py`](../../../tests/unit/model_executor/models/test_weight_utils.py), model and accuracy E2E suites |
+| GLM-5.x CUDA DSA role boundary | [`deepseek_v32.py`](../../../afd_plugin/model_executor/models/deepseek_v32.py) | [`test_deepseek_v32_construction.py`](../../../tests/unit/model_executor/models/test_deepseek_v32_construction.py), [`test_deepseek_v32_weight_policy.py`](../../../tests/unit/model_executor/models/test_deepseek_v32_weight_policy.py), [GLM-5.3 E2E](../../../tests/e2e/models/glm_5_3/test_glm_5_3.py) |
 | DeepSeek V4 CUDA role boundary | [`deepseek_v4.py`](../../../afd_plugin/model_executor/models/deepseek_v4.py) | [`test_deepseek_v4_construction.py`](../../../tests/unit/model_executor/models/test_deepseek_v4_construction.py), [`test_deepseek_v4_proxy.py`](../../../tests/unit/model_executor/models/test_deepseek_v4_proxy.py), [`test_deepseek_v4_weight_policy.py`](../../../tests/unit/model_executor/models/test_deepseek_v4_weight_policy.py) |
 | DeepSeek V4 Ascend Hash-id boundary | [`npu/deepseek_v4.py`](../../../afd_plugin/model_executor/models/npu/deepseek_v4.py), [`ffn/npu/remote.py`](../../../afd_plugin/model_executor/ffn/npu/remote.py) | [`test_deepseek_v4_hash_ids.py`](../../../tests/unit/model_executor/test_deepseek_v4_hash_ids.py), [NPU model role tests](../../../tests/unit/model_executor/models/npu/test_deepseek_v4.py), ids-mode cases in [`test_camp2p_token_ids.py`](../../../tests/unit/connectors/test_camp2p_token_ids.py) |
 | DeepSeek V4.1 Ascend framework adapter | [`npu/deepseek_v41/model.py`](../../../afd_plugin/model_executor/models/npu/deepseek_v41/model.py), [`npu/deepseek_v41/mega_moe.py`](../../../afd_plugin/model_executor/models/npu/deepseek_v41/mega_moe.py), [`npu/deepseek_v41/state.py`](../../../afd_plugin/model_executor/models/npu/deepseek_v41/state.py), [`npu/deepseek_v41/ubatch.py`](../../../afd_plugin/model_executor/models/npu/deepseek_v41/ubatch.py) | [`test_model.py`](../../../tests/unit/model_executor/models/npu/deepseek_v41/test_model.py), [`test_mega_moe.py`](../../../tests/unit/model_executor/models/npu/deepseek_v41/test_mega_moe.py), [`test_state.py`](../../../tests/unit/model_executor/models/npu/deepseek_v41/test_state.py), [`test_ubatch.py`](../../../tests/unit/model_executor/models/npu/deepseek_v41/test_ubatch.py); host tests for role-specific weights, replay, and microbatch execution |
@@ -209,7 +211,8 @@ registers lazy AFD wrapper paths under `AFD`-prefixed aliases.
 | `DeepseekV4ForCausalLM` | `AFDDeepseekV4ForCausalLM` | `AFDDeepseekV4ForCausalLM` |
 | `DSparkDraftModel` | Unsupported | `AFDDSparkDeepseekV4ForCausalLM` (Async CAM: eager/native decode Graph A, eager/FULL F) |
 | `DeepseekV41ForCausalLM` | `AFDDeepseekV41ForCausalLM` | `AFDDeepseekV41ForCausalLM` (NPU framework implementation) |
-| `GlmMoeDsaForCausalLM` | `AFDGlmMoeDsaForCausalLM` | `AFDGlmMoeDsaForCausalLM` |
+| `GlmMoeDsaForCausalLM` | `AFDGlmMoeDsaForCausalLM` | `AFDGlmMoeDsaForCausalLM` (CUDA: NVIDIA DSA wrapper, Attention role; NPU: DeepSeek V2-derived) |
+| `GlmMoeDsaRoutedExperts` | `AFDGlmMoeDsaRoutedExperts` | `AFDGlmMoeDsaRoutedExperts` (internal CUDA FFN-only alias) |
 | `Qwen3MoeForCausalLM` | `AFDQwen3MoeForCausalLM` | `AFDQwen3MoeForCausalLM` |
 | `Qwen3MoeRoutedExperts` | `AFDQwen3MoeRoutedExperts` | `AFDQwen3MoeRoutedExperts` (internal FFN-only alias) |
 | `Qwen3_5MoeForConditionalGeneration` | `AFDQwen3_5MoeForConditionalGeneration` | `AFDQwen3_5MoeForConditionalGeneration` |
@@ -222,13 +225,14 @@ connector, both Qwen3 MoE and DeepSeek V2 select their internal FFN-only shell
 alias (`AFDQwen3MoeRoutedExperts` / `AFDDeepseekV2RoutedExperts`, backed by
 `AFDFFNExpertsModel`) instead of the CausalLM wrapper.
 
-The DeepSeek, DeepSeek V2/V3/V3.2, and GLM aliases share the DeepSeek
-V2-derived implementation. DeepSeek V4, DeepSeek V4.1, Qwen3 MoE, and
-Qwen3.5/3.6 each have a separate wrapper around their matching native
-architecture. These aliases express known compatible architecture families;
-they do not make any wrapper a generic MoE model API. DeepSeek V4.1 has no
-native CUDA implementation, so its alias resolves only on Ascend NPU and
-model-config resolution rejects other device types before model loading.
+The DeepSeek and DeepSeek V2/V3/V3.2 aliases, and the GLM alias on NPU, share
+the DeepSeek V2-derived implementation. GLM-5.x on CUDA, DeepSeek V4, DeepSeek
+V4.1, Qwen3 MoE, and Qwen3.5/3.6 each have a separate wrapper around their
+matching native architecture. These aliases express known compatible
+architecture families; they do not make any wrapper a generic MoE model API.
+DeepSeek V4.1 has no native CUDA implementation, so its alias resolves only on
+Ascend NPU and model-config resolution rejects other device types before model
+loading.
 
 ## Role-aware module construction
 
@@ -278,6 +282,52 @@ Qwen3.5/3.6, and LoRA for DeepSeek V4, whose Attention keeps the MTP hidden
 states. `validate_gpu_model_runner_v2_config` already rejects pipeline
 parallelism, EPLB and the `use_sequence_parallel_moe` config flag for every GPU
 model at Worker startup, so the shared check leaves them out.
+
+### GLM-5.x CUDA boundary
+
+vLLM serves `GlmMoeDsaForCausalLM` on CUDA with its NVIDIA DSA model
+(`vllm.models.deepseek_v32.nvidia.model`): DeepSeek V2/V3 orchestration with
+MLA plus the lightning indexer, fused embedding/RMSNorm, and an MLP output
+left un-reduced until the next layer's fused all-reduce + RMSNorm.
+[`deepseek_v32.py`](../../../afd_plugin/model_executor/models/deepseek_v32.py)
+gives each role its own model. On Attention, `AFDGlmMoeDsaForCausalLM` keeps
+that native forward and loader and copies only the decoder layer and model
+constructors: it builds the DSA attention and the indexer top-k buffer, the
+dense MLPs of the first `first_k_dense_replace` layers, and, per MoE layer,
+the remote-experts shell `AFDDeepseekV2RemoteExpertsMoE` with `sends_routes`
+(gate, native router and shared experts in vLLM's MoE runner, which
+dispatches the routes and combines). A one-pass checkpoint filter keeps
+`self_attn` (indexer included), dense MLP, shared-expert, gate and common
+paths. On the FFN, the routed-experts architecture map selects the FFN-only
+`AFDGlmMoeDsaRoutedExperts` for both FFN hosts (the `vllm serve` FFN worker
+and the standalone FFN service): it builds only each MoE layer's native
+`DeepseekV2MoE` (no shared experts, external routing, no routed scale), loads
+it with the native DSA model loader inherited unchanged, and skips every
+checkpoint tensor except the routed experts and routers of decoder MoE
+layers. No embedding, norm, LM head or attention is allocated on the FFN.
+
+The wrapper requires `DeepEPM2NAFDConnector` with
+`compute_gate_on_attention=true` and rejects Attention TP > 1 (the native
+layer would all-reduce the connector's complete rows TP times), PP and
+sequence-parallel MoE. MTP runs natively on the Attention ranks with the
+native draft model and its local experts. Under DBO,
+[`gpu_deepseek_v32_dbo.py`](../../../afd_plugin/compat/patches/gpu_deepseek_v32_dbo.py)
+gives each micro-batch its own DSA top-k buffer and index groups (the
+layers that reuse an indexer layer's top-k would otherwise read the other
+micro-batch's) and leases the micro-batch compute SM budget to the indexer
+planner. DBO is limited to decode-only micro-batching, so micro-batched
+prefill fails at construction. With CUDA graphs,
+[`gpu_mrv2_ubatching.py`](../../../afd_plugin/compat/patches/gpu_mrv2_ubatching.py)
+falls back to an eager micro-batched step whenever a rank's trailing
+micro-batch would be padding only, which the sparse FP8 MLA builder rejects.
+MTP together with DBO is native since vLLM 0.34 (#61464): verification
+steps split on request boundaries, and under DBO draft prefill runs on the
+draft's own builders, because a micro-batched target forward never writes
+the target's full-batch buffers. The FFN runs the modular experts kernel vLLM
+builds for its `--moe-backend`: MXFP4 routed experts, including
+compressed-tensors W4A8 MXFP4, use `humming` (W4A8 on the checkpoint's block-128
+FP8 activations, so the payload is FP8), and block-128 FP8 experts use
+`deep_gemm`, which also takes the FP8 payload.
 
 ### DeepSeek V4 CUDA boundary
 
