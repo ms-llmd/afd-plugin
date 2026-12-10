@@ -66,15 +66,18 @@ JSON
 }
 
 # service_flags <flag>... -> FLAGS: the flags without Attention's request
-# shaping (--max-num-seqs, --max-num-batched-tokens, --max-model-len). The FFN
-# service plans every step and graph capture from Attention's control
-# payloads, so, as in the E2E harness (tests/e2e/deployment.py), it gets none.
+# shaping (--max-num-seqs, --max-num-batched-tokens, --max-model-len) and
+# without --api-server-count. The FFN service plans every step and graph
+# capture from Attention's control payloads, so, as in the E2E harness
+# (tests/e2e/deployment.py), it gets none, and it runs no API server (its
+# engine parser rejects the front-end flag).
 service_flags() {
     FLAGS=()
     while (($#)); do
         case $1 in
-            --max-num-seqs|--max-num-batched-tokens|--max-model-len) shift ;;  # and its value
-            --max-num-seqs=*|--max-num-batched-tokens=*|--max-model-len=*) ;;
+            --max-num-seqs|--max-num-batched-tokens|--max-model-len|--api-server-count)
+                shift ;;  # and its value
+            --max-num-seqs=*|--max-num-batched-tokens=*|--max-model-len=*|--api-server-count=*) ;;
             *) FLAGS+=("$1") ;;
         esac
         (($#)) && shift

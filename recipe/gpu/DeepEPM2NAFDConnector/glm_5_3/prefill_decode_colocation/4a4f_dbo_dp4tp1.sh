@@ -11,7 +11,6 @@
 AFD_CONNECTOR=${AFD_CONNECTOR:-DeepEPM2NAFDConnector}
 LAYOUT=${LAYOUT:-4A4F}
 MODEL_PATH=${MODEL_PATH:-/path/model_weights/GLM-5.3-MXFP4xFP8}
-FFN_LAUNCH=${FFN_LAUNCH:-worker}   # the FFN service is not validated for GLM-5.x
 # MXFP4 experts on vLLM's Humming experts kernel, W4A8 with the checkpoint's
 # block-128 FP8 activations, so the payload is FP8. A --moe-backend in
 # FFN_ARGS overrides it.

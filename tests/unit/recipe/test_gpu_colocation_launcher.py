@@ -2,9 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
 """The GPU colocation launcher starts the FFN the way each recipe can run.
 
-Dry runs (``AFD_DRY_RUN=1``) of the real recipes: the BF16 DeepEP M2N recipes
-start the FFN on the standalone FFN service under ``torchrun``, the FP8 and
-P2P recipes keep ``vllm serve``, and Attention always runs ``vllm serve``.
+Dry runs (``AFD_DRY_RUN=1``) of the real recipes: the BF16 DeepEP M2N and the
+GLM-5.x recipes start the FFN on the standalone FFN service under ``torchrun``,
+the Qwen3-235B FP8 and P2P recipes keep ``vllm serve``, and Attention always
+runs ``vllm serve``.
 """
 
 from __future__ import annotations
@@ -36,9 +37,9 @@ BF16_M2N_RECIPES = launcher_recipes(
     f"DeepEPM2NAFDConnector/qwen3_30b_a3b/{STAGE}/*.sh",
     f"DeepEPM2NAFDConnector/deepseek_v2_lite/{STAGE}/*.sh",
 )
+GLM_RECIPES = launcher_recipes(f"DeepEPM2NAFDConnector/glm_5_3/{STAGE}/*.sh")
 WORKER_RECIPES = launcher_recipes(
     f"DeepEPM2NAFDConnector/qwen3_235b_a22b_fp8/{STAGE}/*.sh",
-    f"DeepEPM2NAFDConnector/glm_5_3/{STAGE}/*.sh",
     f"P2pNcclAFDConnector/*/{STAGE}/*.sh",
 )
 QWEN3_GRAPH = M2N / "qwen3_30b_a3b" / STAGE / "2a2f_graph_dp2tp1.sh"
@@ -97,7 +98,8 @@ def recipe_id(recipe: Path) -> str:
 
 def test_recipe_sets_are_found() -> None:
     assert QWEN3_GRAPH in BF16_M2N_RECIPES and len(BF16_M2N_RECIPES) >= 8
-    assert P2P_QWEN3 in WORKER_RECIPES and len(WORKER_RECIPES) >= 14
+    assert P2P_QWEN3 in WORKER_RECIPES and len(WORKER_RECIPES) >= 7
+    assert len(GLM_RECIPES) == 7
 
 
 @pytest.mark.parametrize("recipe", BF16_M2N_RECIPES, ids=recipe_id)
@@ -120,7 +122,7 @@ def test_bf16_m2n_recipes_start_the_ffn_service(recipe: Path) -> None:
         assert (flag in ffn) == (flag in attention)
 
 
-@pytest.mark.parametrize("recipe", BF16_M2N_RECIPES, ids=recipe_id)
+@pytest.mark.parametrize("recipe", BF16_M2N_RECIPES + GLM_RECIPES, ids=recipe_id)
 def test_ffn_service_gets_no_request_shaping(recipe: Path) -> None:
     """As in the E2E harness: Attention's control payloads drive every FFN step
     and graph capture, so the batch, length and capture budgets stay there."""
@@ -132,6 +134,46 @@ def test_ffn_service_gets_no_request_shaping(recipe: Path) -> None:
     assert ("--enable-ep-weight-filter" in ffn) == (
         "--enable-ep-weight-filter" in attention
     )
+
+
+@pytest.mark.parametrize(
+    ("recipe", "pod", "placement", "dp", "attention_api"),
+    [
+        (recipe, "AFD_0", "--nnodes=1 --node-rank=0 --master-addr=127.0.0.1", 4, "1")
+        for recipe in GLM_RECIPES
+        if recipe.name.startswith("4a4f_")
+    ]
+    + [
+        (recipe, pod, f"--nnodes=2 --node-rank={rank} {FFN_HEAD}", 8, api)
+        for recipe in GLM_RECIPES
+        if recipe.name.startswith("multipod_")
+        for pod, rank, api in (("AFD_0", 0, "1"), ("AFD_1", 1, "0"))
+    ],
+    ids=lambda value: recipe_id(value) if isinstance(value, Path) else None,
+)
+def test_glm_recipes_start_the_ffn_service(
+    recipe: Path, pod: str, placement: str, dp: int, attention_api: str
+) -> None:
+    commands_by_log = commands(recipe, POD=pod)
+    ffn, attention = commands_by_log["ffn.log"], commands_by_log["attn.log"]
+
+    # FFN on each pod's first four GPUs, one torchrun node per pod.
+    assert ffn.startswith(
+        f"CUDA_VISIBLE_DEVICES=0,1,2,3 torchrun --nproc-per-node=4 {placement} "
+        "--master-port=6240 " + SERVICE
+    )
+    assert f"--tensor-parallel-size 1 --data-parallel-size {dp} " in ffn
+    assert attention.startswith("CUDA_VISIBLE_DEVICES=4,5,6,7 vllm serve /models/m ")
+    assert ATTENTION_STOP in attention
+    # The service runs no API server; Attention keeps the recipe's one, and a
+    # headless Attention pod ends on 0.
+    assert "--api-server-count" not in ffn
+    assert attention.rsplit("--api-server-count ", 1)[1].startswith(attention_api)
+    # The experts kernel is FFN-only; the MTP draft is Attention-only.
+    assert "--moe-backend" in ffn and "--moe-backend" not in attention
+    assert "--speculative-config" not in ffn
+    for flag in ("--enforce-eager", "FULL_DECODE_ONLY", "--enable-dbo"):
+        assert (flag in ffn) == (flag in attention)
 
 
 def test_ffn_args_reach_the_service_as_given() -> None:

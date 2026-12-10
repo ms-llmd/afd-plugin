@@ -3,8 +3,9 @@
 """GLM-5.3 MXFP4xFP8 CUDA cases on one 8-GPU node; IDs only at import.
 
 The native baseline runs DP8 with expert parallelism; the AFD cases run
-DeepEP M2N 4A4F, the FFN running the MXFP4 experts on vLLM's Humming experts
-kernel. Both use the Humming MoE kernel, so the baseline is the control.
+DeepEP M2N 4A4F with the FFN role on the standalone FFN service, running the
+MXFP4 experts on vLLM's Humming experts kernel. Both use the Humming MoE
+kernel, so the baseline is the control.
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ from dataclasses import replace
 from tests.e2e.case import (
     Case,
     CaseEnvironment,
+    FfnService,
     Gsm8kSettings,
     Gsm8kTask,
     Mrv2Check,
@@ -23,8 +25,8 @@ from tests.e2e.presets import DECODE_GRAPH, EAGER
 
 SCENARIOS = (
     "baseline-eager",
-    "afd-deepep-m2n-eager-4a4f",
-    "afd-deepep-m2n-graph-4a4f",
+    "afd-deepep-m2n-faas-eager-4a4f",
+    "afd-deepep-m2n-faas-graph-4a4f",
 )
 GPU_COUNT = 8
 GSM8K_SAMPLES = 50
@@ -41,6 +43,10 @@ COMMON_VLLM_ARGS = (
 # MXFP4 experts on vLLM's Humming kernel: W4A8 with the checkpoint's block-128
 # FP8 activations, so the M2N payload is FP8. Attention takes no MoE backend.
 EXPERTS_VLLM_ARGS = ("--moe-backend=humming",)
+FFN_SERVICE_BACKEND = "gpu-deepep-m2n"
+# The two roles load different shards of the 415 GB checkpoint and can reach
+# the M2N rendezvous far apart on a cold load; the service default is 600 s.
+FFN_SERVICE_AFD_TIMEOUT_S = 3600
 
 
 def build_case(case_id: str, environment: CaseEnvironment) -> Case:
@@ -48,8 +54,8 @@ def build_case(case_id: str, environment: CaseEnvironment) -> Case:
         raise ValueError("GLM-5.3 E2E requires the gpu backend")
     profiles = {
         "baseline-eager": (True, False),
-        "afd-deepep-m2n-eager-4a4f": (False, False),
-        "afd-deepep-m2n-graph-4a4f": (False, True),
+        "afd-deepep-m2n-faas-eager-4a4f": (False, False),
+        "afd-deepep-m2n-faas-graph-4a4f": (False, True),
     }
     baseline, graph = profiles[case_id]
     execution = DECODE_GRAPH if graph else EAGER
@@ -72,7 +78,11 @@ def build_case(case_id: str, environment: CaseEnvironment) -> Case:
     else:
         assert deployment.ffn is not None
         deployment = replace(
-            deployment, ffn=replace(deployment.ffn, vllm_args=EXPERTS_VLLM_ARGS)
+            deployment,
+            ffn=replace(deployment.ffn, vllm_args=EXPERTS_VLLM_ARGS),
+            ffn_service=FfnService(
+                FFN_SERVICE_BACKEND, afd_timeout_s=FFN_SERVICE_AFD_TIMEOUT_S
+            ),
         )
     return Case(
         id=case_id,

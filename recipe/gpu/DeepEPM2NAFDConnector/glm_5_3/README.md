@@ -42,6 +42,11 @@ The native vLLM control on the same node is
 - Attention owns the DSA attention, the indexer, the three dense layers and
   the shared expert; Attention ranks hold no routed experts
   (`--enable-ep-weight-filter`).
+- The FFN runs on the
+  [standalone FFN service](../../../../docs/gpu/STANDALONE_FFN_SERVICE.md)
+  (`FFN_LAUNCH=faas`, the launcher default for this connector);
+  `FFN_LAUNCH=worker` starts it on `vllm serve` instead. The service drops
+  Attention's request shaping and `--api-server-count` from `SERVE_ARGS`.
 - FFN ranks load the FFN-only `AFDGlmMoeDsaRoutedExperts`: the routed experts
   and routers of the 75 MoE layers, with no embedding, LM head, norms or
   attention.
@@ -57,7 +62,8 @@ The native vLLM control on the same node is
   payload follows the FFN's kernel; the connector's `payload_format` option
   is deprecated and ignored.
 - GPU evidence for these recipes predates the move of the FFN to vLLM's
-  modular experts kernels; re-run the E2E harness before relying on them.
+  modular experts kernels, Humming and the FFN service; re-run the E2E
+  harness before relying on them.
 - SM100 (GB200): with `deep_gemm` the payload is FP8 and the FFN reports
   whether it takes UE8M0 scales in the startup handshake. The GLM FP8
   recipes are not validated on SM100.

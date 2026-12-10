@@ -13,7 +13,6 @@
 AFD_CONNECTOR=${AFD_CONNECTOR:-DeepEPM2NAFDConnector}
 LAYOUT=${LAYOUT:-4A4F,4A4F}
 MODEL_PATH=${MODEL_PATH:-/path/model_weights/GLM-5.3}
-FFN_LAUNCH=${FFN_LAUNCH:-worker}   # the FFN service is not validated for GLM-5.x
 # FFN only: its block-FP8 experts run vLLM's DeepGEMM grouped GEMMs (SM90),
 # which take the FP8 payload, so the dispatch payload is FP8.
 # A --moe-backend in FFN_ARGS overrides it.

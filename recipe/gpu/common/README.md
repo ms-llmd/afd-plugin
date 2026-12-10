@@ -118,16 +118,17 @@ VLLM_ARGS="--max-num-seqs 512" ATTN_ARGS="--no-enable-prefix-caching" \
 the [standalone FFN service](../../../docs/gpu/STANDALONE_FFN_SERVICE.md)
 (`torchrun -m afd_plugin.ffn_faas serve --backend gpu-deepep-m2n`, one
 `torchrun` node per pod with FFN GPUs). `FFN_LAUNCH=worker` starts
-`vllm serve`, the default for other connectors. The service runs BF16
-checkpoints at FFN TP 1 only, so the FP8 recipes set `worker`, and `faas` with
-another connector or `FFN_TP` other than 1 stops with an error.
+`vllm serve`, the default for other connectors. The Qwen3-235B FP8 recipes
+set `worker`. The service runs at FFN TP 1 only, so `faas` with another
+connector or `FFN_TP` other than 1 stops with an error.
 
 The service takes the same engine flags as `vllm serve`, except Attention's
 request shaping: it plans every step and graph capture from Attention's
 control payloads. As in the E2E harness, the launcher drops `--max-num-seqs`,
 `--max-num-batched-tokens` and `--max-model-len` from `SERVE_ARGS`,
 `VLLM_ARGS` and the command line, and leaves out the recipe's capture sizes
-(`CUDAGRAPH_CAPTURE_SIZES`). Everything else reaches the service as given,
+(`CUDAGRAPH_CAPTURE_SIZES`). It also drops `--api-server-count`: the service
+runs no API server. Everything else reaches the service as given,
 `FFN_ARGS` included. A capture size passed in `VLLM_ARGS` reaches it too, and
 the service ignores it.
 
