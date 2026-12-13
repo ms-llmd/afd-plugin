@@ -6,17 +6,22 @@ Dry runs (``AFD_DRY_RUN=1``) of the GLM-5.3 FP8 recipes check what each pod
 runs: native instances split data parallelism across their pods, prefill
 produces KV and decode or Attention consumes it, both recipes share one
 prefill, the AFD decode places FFN pods first, and the proxy lists the
-instance leaders.
+instance leaders. One real run (fake servers) checks that the AFD decode
+stops its servers on SIGTERM.
 """
 
 from __future__ import annotations
 
+import os
 import shutil
+import signal
+import subprocess
+import time
 from pathlib import Path
 
 import pytest
 
-from tests.unit.fakes.recipe import commands, run
+from tests.unit.fakes.recipe import RUN_SETTINGS, commands, run
 
 RECIPES = Path(__file__).resolve().parents[3] / "recipe" / "gpu"
 STAGE = "glm_5_3/prefill_decode_disaggregation"
@@ -119,6 +124,65 @@ def test_afd_dbo_splits_decode_steps_only() -> None:
 
     assert "--enable-dbo --dbo-decode-token-threshold 2 " in attention
     assert "--dbo-prefill-token-threshold 4097" in attention
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+@pytest.mark.parametrize("pod", ["0", "2"], ids=["ffn", "attention"])
+def test_afd_decode_stops_its_servers_on_sigterm(tmp_path: Path, pod: str) -> None:
+    # A pod restart sends SIGTERM to the launcher only; servers it leaves
+    # running keep the GPUs and the KV peers' NIXL buffers.
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    pids = tmp_path / "pids"
+    for name in ("vllm", "torchrun"):
+        fake = bin_dir / name
+        fake.write_text('#!/bin/sh\necho $$ >> "$FAKE_PIDS"\nexec sleep 300\n')
+        fake.chmod(0o755)
+    env = {key: value for key, value in os.environ.items() if key not in RUN_SETTINGS}
+    env.pop("AFD_DRY_RUN", None)
+    env.update(
+        PATH=f"{bin_dir}{os.pathsep}{env.get('PATH', '')}",
+        FAKE_PIDS=str(pids),
+        MODEL_PATH="/models/m",
+        ROLE="afd",
+        POD_INDEX=pod,
+        **AFD_POD,
+    )
+    launcher = subprocess.Popen(
+        ["bash", str(AFD)],
+        cwd=tmp_path,
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        deadline = time.monotonic() + 30
+        while not (pids.exists() and pids.read_text().split()):
+            assert launcher.poll() is None, launcher.stderr.read()
+            assert time.monotonic() < deadline, "the server never started"
+            time.sleep(0.05)
+        servers = [int(pid) for pid in pids.read_text().split()]
+
+        launcher.send_signal(signal.SIGTERM)
+        launcher.wait(timeout=10)
+
+        deadline = time.monotonic() + 5
+        while any(_alive(pid) for pid in servers) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert not [pid for pid in servers if _alive(pid)]
+    finally:
+        launcher.kill()
+        for pid in pids.read_text().split() if pids.exists() else ():
+            if _alive(int(pid)):
+                os.kill(int(pid), signal.SIGKILL)
 
 
 @pytest.mark.parametrize(
