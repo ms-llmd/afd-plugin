@@ -19,6 +19,20 @@ RUN_SETTINGS = frozenset(
         "NUM_PREFILL",
         "SERVE_HOST",
         "FFN_STATUS_HOST",
+        # pd_multipod.sh
+        "ROLE",
+        "POD_INDEX",
+        "HW",
+        "DBO",
+        "MODE",
+        "LEADER_HOST",
+        "NIXL_HOST",
+        "PREFILL_HOSTS",
+        "DECODE_HOSTS",
+        "PODS_PER_INSTANCE",
+        "GPUS_PER_POD",
+        "PD_RECIPE_LIB",
+        "UCX_TLS",
     }
 )
 # Attention's request shaping, which the FFN service never gets.

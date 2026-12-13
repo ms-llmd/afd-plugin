@@ -1,0 +1,163 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
+"""The multi-pod prefill/decode launcher starts one role per pod.
+
+Dry runs (``AFD_DRY_RUN=1``) of the GLM-5.3 FP8 recipes check what each pod
+runs: native instances split data parallelism across their pods, prefill
+produces KV and decode or Attention consumes it, both recipes share one
+prefill, the AFD decode places FFN pods first, and the proxy lists the
+instance leaders.
+"""
+
+from __future__ import annotations
+
+import shutil
+from pathlib import Path
+
+import pytest
+
+from tests.unit.fakes.recipe import commands, run
+
+RECIPES = Path(__file__).resolve().parents[3] / "recipe" / "gpu"
+STAGE = "glm_5_3/prefill_decode_disaggregation"
+NATIVE = RECIPES / "baseline" / STAGE / "multipod_pd_fp8.sh"
+AFD = RECIPES / "DeepEPM2NAFDConnector" / STAGE / "multipod_pd_afd_fp8.sh"
+POD = {"LEADER_HOST": "lead", "NIXL_HOST": "10.0.0.5"}
+AFD_POD = {"NIXL_HOST": "10.0.0.5", "FFN_HEAD_HOST": "ffn0", "ATTN_HEAD_HOST": "attn0"}
+
+pytestmark = pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+
+
+@pytest.mark.parametrize(
+    ("hw", "pod", "expected", "absent"),
+    [
+        (
+            "gb200",
+            "0",
+            (
+                "--data-parallel-size 8 --data-parallel-size-local 4 "
+                "--data-parallel-address lead --data-parallel-rpc-port 13365 "
+            ),
+            "--headless",
+        ),
+        ("gb200", "1", "--headless --data-parallel-start-rank 4 ", None),
+        ("h100", "3", "--data-parallel-size 32 --data-parallel-size-local 8 ", None),
+        ("h100", "3", "--headless --data-parallel-start-rank 24 ", None),
+    ],
+)
+def test_native_instance_pods_split_data_parallelism(
+    hw: str, pod: str, expected: str, absent: str | None
+) -> None:
+    command = commands(NATIVE, ROLE="prefill", HW=hw, POD_INDEX=pod, **POD)[
+        "prefill.log"
+    ]
+
+    assert expected in command
+    assert absent is None or absent not in command
+
+
+@pytest.mark.parametrize(
+    ("role", "port", "kv_role", "mode"),
+    [
+        ("prefill", "18301", "kv_producer", "--enforce-eager "),
+        ("decode", "18303", "kv_consumer", "FULL_DECODE_ONLY"),
+    ],
+)
+def test_native_roles_move_kv_from_prefill_to_decode(
+    role: str, port: str, kv_role: str, mode: str
+) -> None:
+    command = commands(NATIVE, ROLE=role, **POD)[f"{role}.log"]
+
+    # The dry run prints the JSON shell-quoted (printf %q).
+    assert f'\\"kv_role\\":\\ \\"{kv_role}\\"' in command
+    assert f"--port {port} " in command
+    assert mode in command
+    assert "VLLM_NIXL_SIDE_CHANNEL_HOST=10.0.0.5 " in command
+    assert "--served-model-name glm-5.3 " in command
+
+
+@pytest.mark.parametrize("hw", ["gb200", "h100"])
+@pytest.mark.parametrize("pod", ["0", "1"])
+def test_native_and_afd_recipes_run_the_same_prefill(hw: str, pod: str) -> None:
+    env = {"ROLE": "prefill", "HW": hw, "POD_INDEX": pod, **POD}
+
+    assert commands(NATIVE, **env) == commands(AFD, **env)
+
+
+@pytest.mark.parametrize(
+    ("hw", "pod", "log"),
+    [
+        ("gb200", "0", "ffn.log"),
+        ("gb200", "3", "attn.log"),
+        ("h100", "1", "ffn.log"),
+        ("h100", "2", "attn.log"),
+    ],
+)
+def test_afd_decode_runs_ffn_pods_first_and_attention_after(
+    hw: str, pod: str, log: str
+) -> None:
+    assert list(commands(AFD, ROLE="afd", HW=hw, POD_INDEX=pod, **AFD_POD)) == [log]
+
+
+def test_afd_decode_gives_kv_and_the_served_name_to_attention_only() -> None:
+    ffn = commands(AFD, ROLE="afd", POD_INDEX="0", **AFD_POD)["ffn.log"]
+    attention = commands(AFD, ROLE="afd", POD_INDEX="2", **AFD_POD)["attn.log"]
+
+    assert '\\"kv_role\\":\\"kv_consumer\\"' in attention
+    assert "--served-model-name glm-5.3 " in attention
+    assert "--port 18000" in attention
+    assert "--kv-transfer-config" not in ffn
+    assert "--served-model-name" not in ffn
+    assert "--moe-backend deep_gemm " in ffn
+    for command in (ffn, attention):
+        assert "DeepEPM2NAFDConnector" in command
+        assert '"num_attention_ranks": 8, "num_ffn_ranks": 8' in command
+
+
+def test_afd_dbo_splits_decode_steps_only() -> None:
+    attention = commands(AFD, ROLE="afd", POD_INDEX="2", DBO="1", **AFD_POD)["attn.log"]
+
+    assert "--enable-dbo --dbo-decode-token-threshold 2 " in attention
+    assert "--dbo-prefill-token-threshold 4097" in attention
+
+
+@pytest.mark.parametrize(
+    ("recipe", "decoders", "ports"),
+    [
+        (NATIVE, "d0 d1", "--decoder-ports 18303 18303"),
+        (AFD, "attn0", "--decoder-ports 18000"),
+        (NATIVE, "d0 d1:9000", "--decoder-ports 18303 9000"),
+    ],
+)
+def test_proxy_lists_every_instance_leader(
+    recipe: Path, decoders: str, ports: str
+) -> None:
+    command = commands(
+        recipe, ROLE="proxy", PREFILL_HOSTS="p0 p1", DECODE_HOSTS=decoders
+    )["proxy.log"]
+
+    assert "--prefiller-hosts p0 p1 --prefiller-ports 18301 18301 " in command
+    assert f"--decoder-hosts {decoders.replace(':9000', '')} {ports}" in command
+    assert "--port 18305 " in command
+
+
+@pytest.mark.parametrize(
+    ("env", "message"),
+    [
+        ({"ROLE": "afd", **POD}, "ROLE must be one of: prefill decode proxy"),
+        ({"ROLE": "decode", "NIXL_HOST": "10.0.0.5"}, "needs LEADER_HOST"),
+        (
+            {"ROLE": "decode", "LEADER_HOST": "lead", "NIXL_HOST": "127.0.0.1"},
+            "cannot reach it",
+        ),
+        ({"ROLE": "prefill", "POD_INDEX": "2", **POD}, "outside an instance of 2 pods"),
+        ({"ROLE": "prefill", "HW": "a100", **POD}, "HW must be gb200 or h100"),
+    ],
+)
+def test_native_recipe_rejects_a_pod_it_cannot_place(
+    env: dict[str, str], message: str
+) -> None:
+    result = run(NATIVE, **env)
+
+    assert result.returncode != 0
+    assert message in result.stderr

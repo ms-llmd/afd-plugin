@@ -209,3 +209,53 @@ Ctrl-C, SIGTERM, or any process exiting stops the rest in this order: `POST
 FFN stops with it), the prefill servers, the proxy. Each step waits up to
 `STOP_TIMEOUT_S` seconds (default 60). A process still running after that gets
 SIGKILL, and the script names it and exits 1.
+
+## Multi-pod prefill/decode
+
+[`pd_multipod.sh`](pd_multipod.sh) runs prefill/decode disaggregation over
+several pods, one role per pod, for models too large for one host. The GLM-5.3
+FP8 recipes use it:
+[native](../baseline/glm_5_3/prefill_decode_disaggregation/README.md) and
+[AFD decode](../DeepEPM2NAFDConnector/glm_5_3/prefill_decode_disaggregation/README.md).
+`ROLE` selects the pod's process:
+
+| `ROLE` | Process | HTTP port |
+| --- | --- | ---: |
+| `prefill` | a pod of a native prefill instance, NIXL `kv_producer` | 18301 |
+| `decode` | a pod of a native decode instance, NIXL `kv_consumer` | 18303 |
+| `afd` | the `LAYOUT` entry `AFD_<POD_INDEX>` of an AFD decode, built by `afd_colocation.sh`; Attention is the NIXL `kv_consumer` and gets `--served-model-name`, the FFN gets neither | 18000 (Attention) |
+| `proxy` | vLLM's NIXL proxy (`tools/proxy_server.py`), the client endpoint | 18305 |
+
+A native *instance* is one engine over `PODS_PER_INSTANCE` pods of
+`GPUS_PER_POD` GPUs (DP × `TP`, expert parallel). Its pod 0 serves the API and
+leads data parallelism on port 13365; pod `k` runs `--headless` from DP start
+rank `k × GPUS_PER_POD / TP`. Every engine pod exports
+`VLLM_NIXL_SIDE_CHANNEL_HOST=$NIXL_HOST` with side-channel port 5601 (vLLM adds
+the DP rank).
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `ROLE` | required | One of the recipe's roles. |
+| `POD_INDEX` | `0` | This pod's index in its instance (`prefill`, `decode`) or in `LAYOUT` (`afd`). |
+| `PODS_PER_INSTANCE` / `GPUS_PER_POD` | recipe | Native instance shape. |
+| `TP` | `1` | TP size of a native instance. |
+| `LEADER_HOST` | required with several pods | Address of the instance's pod 0. |
+| `NIXL_HOST` | `hostname -i` | This pod's address as the KV peers reach it; never loopback. |
+| `UCX_TLS` | unset | NIXL transports; leave unset to let UCX pick NVLink or RDMA. |
+| `PREFILL_HOSTS` / `DECODE_HOSTS` | required for `proxy` | Instance leaders, `host` or `host:port`; the decoder port defaults to the recipe's (18303, or 18000 for an AFD decode). |
+| `PROXY_ARGS` | empty | Extra proxy flags, for example `--workers 4`. |
+| `VLLM_ARGS` | empty | Extra flags of a native instance (`ATTN_ARGS`, `FFN_ARGS` and `VLLM_ARGS` for `afd`, as in [Settings](#settings)). |
+| `SERVE_HOST` | `0.0.0.0` | Bind address of the API servers and the proxy. |
+| `AFD_REPO` | the repository holding the launcher | Root that holds `tools/proxy_server.py`. |
+| `PD_RECIPE_LIB` | next to the recipe in the repository | Path of `pd_multipod.sh`, for a recipe copied out of the repository; `afd_colocation.sh` must sit next to it. |
+| `AFD_DRY_RUN` | empty | Print this pod's commands instead of running them. |
+
+On Kubernetes, give each native instance a StatefulSet with
+`PODS_PER_INSTANCE` replicas and a headless Service, so that `LEADER_HOST`
+(`<name>-0.<name>`) and the proxy's backend list are stable names; give the
+AFD decode one StatefulSet with one replica per `LAYOUT` entry and set
+`FFN_HEAD_HOST` and `ATTN_HEAD_HOST` to its pods. Set `NIXL_HOST` from
+`status.podIP`, and mount `recipe.sh`, `pd_multipod.sh` and
+`afd_colocation.sh` together, pointing `PD_RECIPE_LIB` at the mounted
+`pd_multipod.sh`. Each engine pod writes `<role>.log` (`attn.log` and
+`ffn.log` for `afd`) in its working directory and exits when its process does.
