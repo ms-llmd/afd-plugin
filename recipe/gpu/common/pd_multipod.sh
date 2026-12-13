@@ -119,7 +119,13 @@ pd_afd_serve() {
     # afd_colocation.sh splits ATTN_ARGS on whitespace: the JSON has no spaces.
     ATTN_ARGS="--served-model-name $SERVED_MODEL_NAME --kv-transfer-config {\"kv_connector\":\"NixlConnector\",\"kv_role\":\"kv_consumer\"} ${ATTN_ARGS:-}"
     source "$PD_LIB_DIR/afd_colocation.sh"
+    # Pass SIGTERM/SIGINT on to the servers, as pd_run does for one process:
+    # afd_colocation_serve only waits, and a pod's PID 1 ignores an untrapped
+    # TERM, so a restart would leave the old servers holding the GPUs.
+    trap 'kill -TERM $(jobs -p) 2> /dev/null' TERM INT
     afd_colocation_serve "$@"
+    # A trapped signal ends its wait early; wait for the servers themselves.
+    while [[ -n $(jobs -pr) ]]; do wait; done
 }
 
 # pd_backends DEFAULT_PORT ENTRY... -> HOSTS, PORTS: proxy backends given as
