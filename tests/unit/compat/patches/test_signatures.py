@@ -246,12 +246,12 @@ def _use_installed_patch(binding, symbol, marker_name, install):
             id="hisparse-begin-forward",
         ),
         pytest.param(
-            "vllm.v1.worker.gpu.kv_connector",
-            "KVConnector",
-            "finish_forward",
+            "vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector",
+            "HiSparseConnector",
+            "start_load_kv",
+            "gpu_hisparse_dbo",
             None,
-            "hisparse-step-finish",
-            id="hisparse-step-finish",
+            id="hisparse-start-load-kv",
         ),
         pytest.param(
             "vllm.v1.worker.gpu.spec_decode.dflash.cudagraph",
@@ -358,13 +358,13 @@ def test_patch_preserves_upstream_signature(
         pytest.skip("Async DP overrides apply only to the pinned Ascend runtime")
     if on_ascend and (
         adapter_module in {"gpu_mrv2_ubatching", "gpu_hisparse_dbo"}
-        or scope_name
-        in {"fullgraph-replay", "v4-workspace-slot", "hisparse-step-finish"}
+        or scope_name in {"fullgraph-replay", "v4-workspace-slot"}
     ):
         pytest.skip("CUDA overrides apply only to the pinned GPU runtime")
     # Ascend's platform module replaces TYPE_CHECKING-only config names with
     # None at runtime. Resolve the source annotation against its real class.
     from vllm.config import VllmConfig  # noqa: F401
+    from vllm.forward_context import ForwardContext  # noqa: F401
 
     # 0.34 annotates UBatchRunner.prepare lazily; resolving that string needs
     # the names in this frame's namespace.
@@ -438,11 +438,6 @@ def test_patch_preserves_upstream_signature(
         native_class = getattr(target, owner)
         binding = native_class.__new__(native_class)
         scope = adapter._use_flashmla_workspace_slot(binding, 0)
-    elif scope_name == "hisparse-step-finish":
-        from afd_plugin.compat.patches import gpu_hisparse_dbo as adapter
-
-        binding = getattr(target, owner)()
-        scope = adapter.use_hisparse_step_metadata(binding, [], {})
     elif scope_name in {"ubatch-prepare", "fullgraph-replay", "npu-fullgraph-replay"}:
         if scope_name == "npu-fullgraph-replay":
             from afd_plugin.v1.worker.npu import attention_model_runner_v2 as adapter

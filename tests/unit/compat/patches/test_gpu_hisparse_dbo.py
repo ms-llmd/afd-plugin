@@ -17,6 +17,13 @@ else:
 
 pytest.importorskip("vllm")
 
+from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import (  # noqa: E402
+    HiSparseConnector,
+    HiSparseConnectorMetadata,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.worker import (  # noqa: E402
+    HiSparseConnectorWorker,
+)
 from vllm.model_executor.layers.attention.sparse_mla_attention import (  # noqa: E402
     SparseMLACommonMetadata,
 )
@@ -132,24 +139,56 @@ def test_micro_batch_reads_rank_tables_from_its_first_row(run_as):
     assert runtime._step_rows(4) == slice(0, 4)
 
 
-def test_step_thread_prepares_the_whole_step_for_host_mirroring(run_as):
-    """MRV2 gives the connector no metadata on a micro-batched step."""
+def test_ready_events_survive_forward_resets_and_stay_local(run_as):
+    runtime = HiSparseRuntime.__new__(HiSparseRuntime)
+    event = object()
+    run_as(0)
+    runtime._layer_ready_event = event
+    runtime._swap_staged = True
+    run_as(1)
+    assert runtime._layer_ready_event is None
+    run_as(None)
+    runtime.begin_forward()
+    run_as(0)
+    runtime.begin_forward()
+    assert not runtime._swap_staged
+    assert runtime._layer_ready_event is event
+
+
+def _connector(handle):
+    worker = object.__new__(HiSparseConnectorWorker)
+    worker.start_step = MagicMock()
+    worker._block_row_offsets = torch.arange(4, dtype=torch.int32)
+    worker._group_leaders = (("layer", handle),)
+    connector = object.__new__(HiSparseConnector)
+    connector.connector_worker = worker
+    connector._get_connector_metadata = MagicMock(
+        return_value=HiSparseConnectorMetadata(None, (), (), {}, True, {})
+    )
+    return connector
+
+
+@pytest.mark.parametrize("query_len", [1, 4])
+def test_connector_prepares_whole_step_for_host_mirroring(run_as, query_len):
     handle = _handle(eager_host_mirror=True)
-    native_finish = MagicMock()
-    connector = SimpleNamespace(finish_forward=native_finish)
-    # The second micro-batch lies in the DP padding of a FULL graph: its
-    # request slice is clamped onto the last real request.
-    forward_contexts = [
-        SimpleNamespace(attn_metadata={"layer": _metadata(1, 1)}),
-        SimpleNamespace(attn_metadata={"layer": _metadata(1, 2, 0)}),
-    ]
-    layers = {"layer": SimpleNamespace(hisparse_cache=handle)}
+    connector = _connector(handle)
+    connector.start_load_kv(None, num_tokens=2 * query_len, request_ids=["a", "b"])
+    assert handle.decode_batch == (query_len == 1)
+    assert handle.host_mirror_required
+    assert handle.num_actual_tokens == 2 * query_len
+    assert handle.req_id_per_token.dtype == torch.int32
+    assert handle.req_id_per_token.tolist() == [0] * query_len + [1] * query_len
 
-    with patch.use_hisparse_step_metadata(connector, forward_contexts, layers):
-        connector.finish_forward()
 
-        native_finish.assert_called_once_with()
-        assert handle.decode_batch and handle.host_mirror_required
-        assert handle.num_actual_tokens == 2
-        assert handle.req_id_per_token.tolist() == [0, 1]
-    assert connector.finish_forward is native_finish
+def test_connector_preserves_native_metadata_and_empty_steps(run_as):
+    handle = _handle()
+    connector = _connector(handle)
+    connector.start_load_kv(None)
+    assert handle.num_actual_tokens == 0
+    metadata = _metadata(3, 2, 2)
+    connector.start_load_kv(
+        None, num_tokens=3, request_ids=["a", "b"], attn_metadata={"layer": metadata}
+    )
+    assert handle.req_id_per_token is metadata.req_id_per_token
+    with pytest.raises(ValueError, match="uniform decode"):
+        connector.start_load_kv(None, num_tokens=3, request_ids=["a", "b"])

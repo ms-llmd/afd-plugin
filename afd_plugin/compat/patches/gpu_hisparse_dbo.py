@@ -15,61 +15,55 @@ overwrites the first one's rows. Native vLLM 0.34 DBO has the same gap.
 ``install_hisparse_ubatch_state`` keeps the native runtimes, handles and
 index groups and makes their attributes resolve per micro-batch. Per-forward
 state gets one value per micro-batch, next to the native one of the step
-thread; a step-thread write also drops the micro-batches' values, so a reset
-between steps leaves none behind. Rank-wide buffers resolve to the calling micro-batch's rows, at its
+thread. A step-thread reset clears the micro-batches' handle state.
+Rank-wide buffers resolve to the calling micro-batch's rows, at its
 token or request offset in the parent batch; these are views, so the residency
 kernel on the side stream needs no extra GPU work to wait for. Native forward
 code is not copied, apart from the swap-row allocation and the swap reset.
 
-``use_hisparse_step_metadata`` gives the connector the whole step's view that
-host mirroring needs: MRV2 hands it no attention metadata on a micro-batched
-step.
+The HiSparse connector builds the whole-step view for host mirroring from
+the worker's token count and request IDs on a micro-batched step.
 
 Upstream fix: https://github.com/vllm-project/vllm/pull/71629. Remove when
 the pinned vLLM contains it.
 """
 
-from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
-from dataclasses import dataclass
-from types import MethodType
-from typing import TYPE_CHECKING
+from collections.abc import Callable
+from dataclasses import dataclass, fields
+from typing import Any
 
 import torch
-from vllm.forward_context import ForwardContext
-from vllm.model_executor.layers.attention.sparse_mla_attention import (
-    SparseMLACommonMetadata,
+from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import (
+    HiSparseConnector,
 )
+from vllm.forward_context import ForwardContext
 from vllm.v1.attention.backends.mla.index_group import HiSparseMLAIndexGroup
 from vllm.v1.hisparse.runtime import HiSparseCacheHandle, HiSparseRuntime
-from vllm.v1.worker.gpu.kv_connector import KVConnector
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id, dbo_enabled
 
 from afd_plugin.forward_context import get_afd_metadata_from_forward_context
 
-if TYPE_CHECKING:
-    from vllm.model_executor.layers.attention.mla_attention import MLAAttention
+_NATIVE_START_LOAD_KV = HiSparseConnector.start_load_kv
 
-_PER_UBATCH_PREFIX = "_afd_per_ubatch_"
 
-# Per-forward state and the value a micro-batch reads before it writes one.
-_RUNTIME_FORWARD_STATE: dict[str, object] = {
-    "_layer_ready_event": None,
-    "_swap_staged": False,
-    "_swap_step": 0,
-}
-_HANDLE_FORWARD_STATE: dict[str, object] = {
-    "dummy_batch": False,
-    "decode_batch": False,
-    "prefetch_decode_group": False,
-    "num_actual_tokens": 0,
-    "num_decode_tokens": 0,
-    "req_id_per_token": None,
-    "host_mirror_required": False,
-    # Row mirrors cover the whole step: the step thread submits them once
-    # every micro-batch has written its rows.
-    "submit_layer_mirror": None,
-}
+@dataclass
+class _ForwardState:
+    dummy_batch: bool = False
+    decode_batch: bool = False
+    prefetch_decode_group: bool = False
+    num_actual_tokens: int = 0
+    num_decode_tokens: int = 0
+    req_id_per_token: torch.Tensor | None = None
+    host_mirror_required: bool = False
+    # The step thread submits layer mirrors once for both micro-batches.
+    submit_layer_mirror: Callable[[], None] | None = None
+
+
+@dataclass
+class _SwapState:
+    _swap_staged: bool = False
+    _swap_step: int = 0
+    _layer_ready_event: torch.Event | None = None
 
 
 def ubatch_rows(buffer: torch.Tensor, per_request: bool = False) -> torch.Tensor:
@@ -84,32 +78,42 @@ def ubatch_rows(buffer: torch.Tensor, per_request: bool = False) -> torch.Tensor
 
 
 class _PerUBatch:
-    """An attribute with one value per micro-batch.
+    """Expose the flat v0.34 fields backed by one state per micro-batch.
 
-    The step thread prepares and finishes the whole step around the
-    micro-batches and keeps the native instance attribute. Its writes drop the
-    micro-batches' values: they belong to a forward that has ended.
+    Existing step-thread attributes stay in place, including those created
+    before installation. Reset all related fields together between steps.
     """
 
-    def __init__(self, name: str, default: object) -> None:
+    def __init__(
+        self, name: str, factory: type[_ForwardState] | type[_SwapState]
+    ) -> None:
         self.name = name
-        self.default = default
+        self.factory = factory
+        self.key = f"_afd_ubatch_{factory.__name__}"
+
+    def _state(self, obj: object) -> _ForwardState | _SwapState:
+        states = vars(obj).setdefault(self.key, {})
+        index = dbo_current_ubatch_id()
+        if index not in states:
+            states[index] = self.factory()
+        return states[index]
 
     def __get__(self, obj: object, owner: type | None = None) -> object:
         if obj is None:
             return self
         if not dbo_enabled():
             return vars(obj)[self.name]
-        values = vars(obj).get(f"{_PER_UBATCH_PREFIX}{self.name}", {})
-        return values.get(dbo_current_ubatch_id(), self.default)
+        return getattr(self._state(obj), self.name)
 
     def __set__(self, obj: object, value: object) -> None:
         if not dbo_enabled():
             vars(obj)[self.name] = value
-            vars(obj).pop(f"{_PER_UBATCH_PREFIX}{self.name}", None)
+            # Keep each lane's CUDA event across forwards. begin_forward
+            # resets both swap fields on the lane that will use them.
+            if self.factory is _ForwardState or self.name == "_layer_ready_event":
+                vars(obj).pop(self.key, None)
             return
-        values = vars(obj).setdefault(f"{_PER_UBATCH_PREFIX}{self.name}", {})
-        values[dbo_current_ubatch_id()] = value
+        setattr(self._state(obj), self.name, value)
 
 
 class _UBatchRows:
@@ -181,10 +185,11 @@ def install_hisparse_ubatch_state() -> None:
     Binds the vLLM classes of this process, so it holds for the target model
     and for an MTP draft model, whose forward runs on the step thread.
     """
-    for name, default in _RUNTIME_FORWARD_STATE.items():
-        setattr(HiSparseRuntime, name, _PerUBatch(name, default))
-    for name, default in _HANDLE_FORWARD_STATE.items():
-        setattr(HiSparseCacheHandle, name, _PerUBatch(name, default))
+    HiSparseConnector.start_load_kv = start_load_kv
+    for field in fields(_SwapState):
+        setattr(HiSparseRuntime, field.name, _PerUBatch(field.name, _SwapState))
+    for field in fields(_ForwardState):
+        setattr(HiSparseCacheHandle, field.name, _PerUBatch(field.name, _ForwardState))
     # A micro-batch numbers its requests from zero, so it reads the request
     # tables from its first request.
     for name in ("request_state_indices", "hot_block_table"):
@@ -211,86 +216,32 @@ class _StepMetadata:
     req_id_per_token: torch.Tensor
 
 
-def _merge_ubatch_metadata(parts: list[SparseMLACommonMetadata]) -> _StepMetadata:
-    """One layer's metadata for a whole step, from its micro-batches.
-
-    Only uniform decode steps are micro-batched, so every request of the step
-    holds the same number of rows. The micro-batches' request counts cannot be
-    summed: one that falls inside the DP padding is clamped onto real requests.
-    """
-    num_tokens = sum(part.num_actual_tokens for part in parts)
-    query_len = max(part.max_query_len for part in parts)
-    req_ids = parts[0].req_id_per_token
-    req_id_per_token = torch.arange(
-        num_tokens, dtype=req_ids.dtype, device=req_ids.device
-    )
-    if query_len > 1:
-        req_id_per_token //= query_len
-    return _StepMetadata(
-        num_actual_tokens=num_tokens,
-        num_decode_tokens=sum(part.num_decode_tokens for part in parts),
-        num_reqs=num_tokens // max(query_len, 1),
-        max_query_len=query_len,
-        req_id_per_token=req_id_per_token,
-    )
-
-
-@contextmanager
-def use_hisparse_step_metadata(
-    connector: KVConnector,
-    forward_contexts: list[ForwardContext],
-    layers: Mapping[str, "MLAAttention"],
-) -> Iterator[None]:
-    """Give host mirroring the whole step's view of a micro-batched step.
-
-    ``layers`` maps each attention layer's name to the layer. The micro-batches
-    prepare their own state inside the forward, and a FULL graph replay
-    prepares none, so the step thread prepares the group leaders from the
-    micro-batches' metadata before the connector mirrors the written rows.
-    """
-    state = vars(connector)
-    had_override = "finish_forward" in state
-    previous_override = state.get("finish_forward")
-    original_finish = connector.finish_forward
-    attn_metadata = [context.attn_metadata for context in forward_contexts]
-
-    # Patch reason: native MRV2 passes the connector no attention metadata on
-    # a micro-batched step, so the native finish mirrors nothing.
-    # Patch functionality: prepare the native handles for the whole step, then
-    # run the native finish unchanged.
-    # Signature: matches KVConnector.finish_forward in
-    # vllm/v1/worker/gpu/kv_connector.py at vLLM v0.34.0
-    # 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca.
-    def finish_forward(self) -> None:
-        # ### PATCH START: prepare the whole step's mirror metadata.
-        merged: dict[int, _StepMetadata] = {}
-        for layer_name, first in attn_metadata[0].items():
-            if not isinstance(first, SparseMLACommonMetadata):
-                continue
-            cache = layers[layer_name].hisparse_cache
-            if cache is None or not cache.runtime.is_group_leader:
-                continue
-            parts = [metadata[layer_name] for metadata in attn_metadata]
-            # Layers that share an attention group share one metadata object.
-            step = merged.get(id(first))
-            if step is None:
-                step = merged[id(parts[0])] = _merge_ubatch_metadata(parts)
-            cache.prepare_group_for_batch(step)
-        # ### PATCH END: prepare the whole step's mirror metadata.
-        original_finish()
-
-    connector.finish_forward = MethodType(finish_forward, connector)
-    try:
-        yield
-    finally:
-        if had_override:
-            connector.finish_forward = previous_override
-        else:
-            del connector.finish_forward
+# Patch reason: MRV2 omits step-wide attention metadata for DBO.
+# Patch functionality: reconstruct the uniform decode view before the native
+# connector prepares the host mirrors, as in vllm-project/vllm#71629.
+# Signature: HiSparseConnector.start_load_kv in vLLM 0.34.0
+# vllm/distributed/kv_transfer/kv_connector/v1/hisparse/connector.py.
+def start_load_kv(self, forward_context: ForwardContext, **kwargs: Any) -> None:
+    num_tokens = int(kwargs.get("num_tokens") or 0)
+    if num_tokens and kwargs.get("attn_metadata") is None:
+        num_reqs = len(kwargs["request_ids"])
+        if not num_reqs or num_tokens % num_reqs:
+            raise ValueError("HiSparse DBO requires a uniform decode step")
+        worker = self.connector_worker
+        assert worker is not None
+        rows = torch.arange(
+            num_tokens, dtype=torch.int32, device=worker._block_row_offsets.device
+        )
+        query_len = num_tokens // num_reqs
+        step = _StepMetadata(
+            num_actual_tokens=num_tokens,
+            num_decode_tokens=num_tokens,
+            num_reqs=num_reqs,
+            max_query_len=query_len,
+            req_id_per_token=rows // query_len,
+        )
+        kwargs["attn_metadata"] = {name: step for name, _ in worker._group_leaders}
+    _NATIVE_START_LOAD_KV(self, forward_context, **kwargs)
 
 
-__all__ = [
-    "install_hisparse_ubatch_state",
-    "ubatch_rows",
-    "use_hisparse_step_metadata",
-]
+__all__ = ["install_hisparse_ubatch_state", "ubatch_rows"]
