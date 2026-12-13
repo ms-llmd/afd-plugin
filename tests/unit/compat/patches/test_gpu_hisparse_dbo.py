@@ -172,7 +172,11 @@ def _connector(handle):
 def test_connector_prepares_whole_step_for_host_mirroring(run_as, query_len):
     handle = _handle(eager_host_mirror=True)
     connector = _connector(handle)
-    connector.start_load_kv(None, num_tokens=2 * query_len, request_ids=["a", "b"])
+    connector.start_load_kv(
+        SimpleNamespace(attn_metadata=None),
+        num_tokens=2 * query_len,
+        request_ids=["a", "b"],
+    )
     assert handle.decode_batch == (query_len == 1)
     assert handle.host_mirror_required
     assert handle.num_actual_tokens == 2 * query_len
@@ -191,4 +195,17 @@ def test_connector_preserves_native_metadata_and_empty_steps(run_as):
     )
     assert handle.req_id_per_token is metadata.req_id_per_token
     with pytest.raises(ValueError, match="uniform decode"):
-        connector.start_load_kv(None, num_tokens=3, request_ids=["a", "b"])
+        connector.start_load_kv(
+            SimpleNamespace(attn_metadata=None), num_tokens=3, request_ids=["a", "b"]
+        )
+
+
+def test_connector_leaves_eager_prefill_to_native_layers(run_as):
+    handle = _handle()
+    connector = _connector(handle)
+    metadata = _metadata(2048, 1, 2048)
+    metadata.num_decode_tokens = 0
+    context = SimpleNamespace(attn_metadata={"layer": metadata})
+    connector.start_load_kv(context, num_tokens=2048, request_ids=["a"])
+    assert handle.num_actual_tokens == 0
+    assert not handle.host_mirror_required

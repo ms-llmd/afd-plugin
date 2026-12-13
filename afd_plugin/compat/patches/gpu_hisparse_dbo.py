@@ -223,7 +223,13 @@ class _StepMetadata:
 # vllm/distributed/kv_transfer/kv_connector/v1/hisparse/connector.py.
 def start_load_kv(self, forward_context: ForwardContext, **kwargs: Any) -> None:
     num_tokens = int(kwargs.get("num_tokens") or 0)
-    if num_tokens and kwargs.get("attn_metadata") is None:
+    # Eager non-DBO forwards pass metadata only through the context.
+    # Their layers prepare the real prefill or mixed batch themselves.
+    if (
+        num_tokens
+        and kwargs.get("attn_metadata") is None
+        and forward_context.attn_metadata is None
+    ):
         num_reqs = len(kwargs["request_ids"])
         if not num_reqs or num_tokens % num_reqs:
             raise ValueError("HiSparse DBO requires a uniform decode step")
