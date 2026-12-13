@@ -230,6 +230,30 @@ def _use_installed_patch(binding, symbol, marker_name, install):
             id="fullgraph-replay",
         ),
         pytest.param(
+            "vllm.v1.hisparse.runtime",
+            "HiSparseRuntime",
+            "_step_rows",
+            "gpu_hisparse_dbo",
+            None,
+            id="hisparse-swap-rows",
+        ),
+        pytest.param(
+            "vllm.v1.hisparse.runtime",
+            "HiSparseRuntime",
+            "begin_forward",
+            "gpu_hisparse_dbo",
+            None,
+            id="hisparse-begin-forward",
+        ),
+        pytest.param(
+            "vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector",
+            "HiSparseConnector",
+            "start_load_kv",
+            "gpu_hisparse_dbo",
+            None,
+            id="hisparse-start-load-kv",
+        ),
+        pytest.param(
             "vllm.v1.worker.gpu.spec_decode.dflash.cudagraph",
             None,
             "_prepare_dflash_inputs_to_capture",
@@ -333,13 +357,14 @@ def test_patch_preserves_upstream_signature(
     ):
         pytest.skip("Async DP overrides apply only to the pinned Ascend runtime")
     if on_ascend and (
-        adapter_module == "gpu_mrv2_ubatching"
+        adapter_module in {"gpu_mrv2_ubatching", "gpu_hisparse_dbo"}
         or scope_name in {"fullgraph-replay", "v4-workspace-slot"}
     ):
         pytest.skip("CUDA overrides apply only to the pinned GPU runtime")
     # Ascend's platform module replaces TYPE_CHECKING-only config names with
     # None at runtime. Resolve the source annotation against its real class.
     from vllm.config import VllmConfig  # noqa: F401
+    from vllm.forward_context import ForwardContext  # noqa: F401
 
     # 0.34 annotates UBatchRunner.prepare lazily; resolving that string needs
     # the names in this frame's namespace.
