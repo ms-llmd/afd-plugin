@@ -42,8 +42,8 @@ deployment's choice; the proxy lists them.
 | NIXL role | `kv_producer` | `kv_consumer` |
 | Mode | eager | `FULL_DECODE_ONLY` graphs of `CUDAGRAPH_CAPTURE_SIZES` (`1,2,4,8`) |
 | `--max-num-seqs` per DP rank | `MAX_NUM_SEQS_PREFILL` (8) | `MAX_NUM_SEQS_DECODE` (16) |
-| `--max-num-batched-tokens` | `MAX_NUM_BATCHED_TOKENS` (32768) | default |
-| `--gpu-memory-utilization` | `GPU_MEMORY_UTILIZATION_PREFILL` (0.88) | `GPU_MEMORY_UTILIZATION_DECODE` (0.9) |
+| `--max-num-batched-tokens` | `MAX_NUM_BATCHED_TOKENS` (16384) | default |
+| `--gpu-memory-utilization` | `GPU_MEMORY_UTILIZATION_PREFILL` (0.90) | `GPU_MEMORY_UTILIZATION_DECODE` (0.9) |
 
 Both roles: `--kv-cache-dtype fp8`, `--enable-ep-weight-filter`,
 `--moe-backend deep_gemm` (`MOE_BACKEND`), `--enable-prefix-caching`,

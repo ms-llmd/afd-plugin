@@ -26,8 +26,8 @@ MAX_MODEL_LEN=${MAX_MODEL_LEN:-262144}
 ENGINE_ARGS=(--enable-ep-weight-filter --kv-cache-dtype fp8 --max-model-len "$MAX_MODEL_LEN"
              --moe-backend "${MOE_BACKEND:-deep_gemm}" --enable-prefix-caching)
 PREFILL_ARGS=(--enforce-eager --max-num-seqs "${MAX_NUM_SEQS_PREFILL:-8}"
-              --max-num-batched-tokens "${MAX_NUM_BATCHED_TOKENS:-32768}"
-              --gpu-memory-utilization "${GPU_MEMORY_UTILIZATION_PREFILL:-0.88}")
+              --max-num-batched-tokens "${MAX_NUM_BATCHED_TOKENS:-16384}"
+              --gpu-memory-utilization "${GPU_MEMORY_UTILIZATION_PREFILL:-0.90}")
 
 # Decode: FULL_DECODE_ONLY graphs up to the largest capture size; larger
 # batches run without a graph.
