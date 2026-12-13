@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, cast
@@ -47,6 +48,8 @@ if TYPE_CHECKING:
     from vllm.sequence import IntermediateTensors
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
+
+logger = logging.getLogger(__name__)
 
 
 class GPUFFNModelRunner:
@@ -289,10 +292,8 @@ class GPUFFNModelRunner:
         # The wire slot carries one payload: either token ids or Attention-side
         # routing. Routing wins when the model declares it, because a sync
         # gate-on-Attention model does not need ids on the FFN side at all.
-        recv_routing = getattr(model, "afd_requires_attention_routing", False)
-        recv_input_ids = (
-            False if recv_routing else getattr(model, "afd_requires_input_ids", False)
-        )
+        recv_routing = model.afd_requires_attention_routing
+        recv_input_ids = False if recv_routing else model.afd_requires_input_ids
         with _ffn_forward_context(self.vllm_config) as forward_context:
             for layer_idx in layer_indices:
                 uses_remote_experts = layer_idx in experts_layer_indices
@@ -404,9 +405,26 @@ class GPUFFNModelRunner:
             setattr(self, config_name, updated_config)
 
     def reload_weights(self) -> None:
+        """Reload the weights and drop the captured CUDA graphs.
+
+        The graphs hold the old weight and workspace addresses; later steps
+        run eagerly.
+        """
         if self.model is None:
             raise RuntimeError("Cannot reload weights before model is loaded")
+        self._reset_cuda_graphs()
         self.load_model()
+
+    def _reset_cuda_graphs(self) -> None:
+        if self._cuda_graphs:
+            logger.warning(
+                "Reloading weights drops %d captured FFN CUDA graphs; the "
+                "affected steps run eagerly",
+                len(self._cuda_graphs),
+            )
+        for graph_info in self._cuda_graphs.values():
+            graph_info["graph"].reset()
+        self._cuda_graphs.clear()
 
     def _dummy_run(
         self,
@@ -534,9 +552,7 @@ class GPUFFNModelRunner:
         # ### PATCH START: release native-equivalent and AFD-owned GPU state.
         stop_afd_gpu_profiler(self.prof)
         try:
-            for graph_info in self._cuda_graphs.values():
-                graph_info["graph"].reset()
-            self._cuda_graphs.clear()
+            self._reset_cuda_graphs()
             self._graph_memory_pool = None
             self.vllm_config.compilation_config.static_forward_context.clear()
             self.model = None

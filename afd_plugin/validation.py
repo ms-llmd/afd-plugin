@@ -12,6 +12,7 @@ from afd_plugin.config import (
     AFD_ASYNC_CONNECTOR,
     CAMP2P_CONNECTOR,
     DEEPEP_M2N_CONNECTORS,
+    MEGA_CONNECTOR,
     AFDConfig,
     parse_afd_config,
 )
@@ -56,6 +57,8 @@ ATTENTION_ROUTING_MODEL_ARCHITECTURES: Final[tuple[str, ...]] = (
     "DeepseekV2ForCausalLM",
     "GlmMoeDsaForCausalLM",
     "GlmMoeDsaRoutedExperts",
+    "DeepseekV2RoutedExperts",
+    "Qwen3_5MoeForConditionalGeneration",
 )
 
 
@@ -84,6 +87,15 @@ def cam_receive_capacity() -> int:
     return capacity
 
 
+def is_v41_mega_attention(config: VllmConfig, afd: AFDConfig | None) -> bool:
+    if afd is None or afd.connector != MEGA_CONNECTOR or afd.role != "attention":
+        return False
+    return (
+        getattr(config.model_config.hf_text_config, "model_type", None)
+        == "deepseek_v41"
+    )
+
+
 def validate_no_pp_or_cp(vllm_config: VllmConfig) -> None:
     parallel = vllm_config.parallel_config
     if (
@@ -101,10 +113,14 @@ def validate_afd_world_size(vllm_config: VllmConfig, afd_config: AFDConfig) -> N
         if afd_config.is_attention_server
         else afd_config.num_ffn_ranks
     )
-    distributed = parallel.data_parallel_size * parallel.tensor_parallel_size
+    distributed = (
+        parallel.data_parallel_size
+        * parallel.tensor_parallel_size
+        * parallel.prefill_context_parallel_size
+    )
     if configured != distributed:
         raise RuntimeError(
-            f"AFD ModelRunnerV2 {afd_config.role} ranks must match DP * TP: "
+            f"AFD ModelRunnerV2 {afd_config.role} ranks must match DP * TP * PCP: "
             f"configured={configured}, distributed={distributed}",
         )
 
@@ -225,7 +241,11 @@ def validate_npu_model_runner_v2_config(
     afd_config = parse_afd_config(vllm_config, expected_role=expected_role)
     if device_type != "npu":
         raise RuntimeError("AFD NPU ModelRunnerV2 requires NPU")
-    if afd_config.connector not in (AFD_ASYNC_CONNECTOR, CAMP2P_CONNECTOR):
+    if afd_config.connector not in (
+        AFD_ASYNC_CONNECTOR,
+        CAMP2P_CONNECTOR,
+        MEGA_CONNECTOR,
+    ):
         raise RuntimeError(
             "AFD NPU ModelRunnerV2 requires either synchronous CAMP2pAFDConnector "
             "or Async CAM",
@@ -234,7 +254,13 @@ def validate_npu_model_runner_v2_config(
     # live in feature_validation and run from both workers before this point.
 
     parallel = vllm_config.parallel_config
-    validate_no_pp_or_cp(vllm_config)
+    if not is_v41_mega_attention(vllm_config, afd_config):
+        validate_no_pp_or_cp(vllm_config)
+    elif (
+        parallel.pipeline_parallel_size != 1
+        or parallel.decode_context_parallel_size != 1
+    ):
+        raise RuntimeError("DeepSeek V4.1 Mega requires PP1 and DCP1")
     validate_afd_world_size(vllm_config, afd_config)
     if (
         not parallel.enable_expert_parallel
@@ -276,6 +302,17 @@ def validate_npu_model_runner_v2_config(
                 )
             if parallel.tensor_parallel_size != 1:
                 raise RuntimeError("Async FFN FULL requires F TP=1")
+    elif afd_config.connector == MEGA_CONNECTOR:
+        if (
+            not afd_config.async_dp
+            or not vllm_config.model_config.enforce_eager
+            or not afd_config.compute_gate_on_attention
+        ):
+            raise RuntimeError(
+                "Mega requires eager execution, async DP and Attention routing"
+            )
+        if uses_dbo and not afd_config.is_attention_server:
+            raise RuntimeError("Mega DBO/ubatching requires the Attention role")
     else:
         if (
             uses_dbo

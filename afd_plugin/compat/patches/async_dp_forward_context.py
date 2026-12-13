@@ -34,6 +34,7 @@ _FORWARD_CONTEXT_IMPORT_MODULES = (
     "vllm.v1.worker.gpu.kv_connector",
     "vllm.v1.worker.gpu.model_runner",
     "vllm_ascend.ascend_forward_context",
+    "vllm_ascend.models.deepseek_v41.decoder_replay_state",
     "vllm_ascend.worker.v2.aclgraph_utils",
 )
 
@@ -188,7 +189,7 @@ def set_forward_context(
                     )
 
 
-if _is_target_vllm_compatible("npu"):
+if _is_target_vllm_compatible(allow_missing=False):
     forward_context_module.set_forward_context = set_forward_context
     for module_name in _FORWARD_CONTEXT_IMPORT_MODULES:
         module = sys.modules.get(module_name)

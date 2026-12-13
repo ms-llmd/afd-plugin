@@ -2,22 +2,39 @@
 
 Run a registered CUDA routed-experts model in independent F-only processes
 with `torchrun -m afd_plugin.ffn_faas serve --backend gpu-deepep-m2n`. The
-service loads only the routed experts, reuses vLLM's native loader and the
-existing DeepEP M2N FFN runtime, and constructs no vLLM Worker, upstream
-ModelRunner, EngineCore, scheduler, KV cache or complete CausalLM. Attention
-keeps its existing `vllm serve` launch, model, connector and DBO path.
+service loads the FFN model (see [Models](#models)), reuses vLLM's native
+loader and the existing DeepEP M2N FFN runtime, and constructs no vLLM
+Worker, upstream ModelRunner, EngineCore, scheduler, KV cache or Attention
+layers. Attention keeps its existing `vllm serve` launch, model, connector
+and DBO path.
 
 ## Supported configuration
 
 | Supported | Rejected at startup |
 | --- | --- |
-| A registered CUDA routed-experts model; currently `Qwen3MoeForCausalLM`, BF16, every layer MoE, no shared experts | Unregistered models, FP8 or any `quantization_config`, dense or partial-MoE Qwen3, shared experts |
-| `DeepEPM2NAFDConnector` with `payload_format: bf16` | P2P, afdEP-direct, flexible placement, FP8 payload |
+| A registered CUDA routed-experts model in BF16, or with block-FP8 (128×128) weights; see [Models](#models) | Unregistered models, other quantization, Qwen3 with dense layers or shared experts |
+| `DeepEPM2NAFDConnector` with `payload_format: bf16` for BF16 weights, or `fp8_block128_fp32` for block-FP8 weights | P2P, afdEP-direct, flexible placement, a payload that doesn't match the weights |
 | F TP=1, EP over all F ranks, linear expert placement | EPLB, elastic EP, redundant experts, PP/CP, LoRA, speculative decoding |
 | Eager, FULL_DECODE_ONLY CUDA graphs, DBO with two lanes (eager and graph) | Other graph modes, more than two micro-batches |
 | SM90 or newer (H100, H200, GB200) | Pre-Hopper GPUs |
 
-The routed experts must divide evenly across the F ranks.
+The routed experts must divide evenly across the F ranks. One F rank, which
+holds every expert, also works; the DeepSeek-V2-Lite 2P1A1F recipes run one.
+
+### Models
+
+The model registry picks the FFN model, as on the Worker path: an FFN-only
+shell when the architecture has one, otherwise its role-aware AFD model.
+Routing, shared experts and dense layers run on Attention.
+
+| Architecture | FFN model | F allocates |
+| --- | --- | --- |
+| `Qwen3MoeForCausalLM` (every layer MoE, no shared experts) | `AFDQwen3MoeRoutedExperts`, an FFN-only shell | `model.layers.<i>.mlp` only: gate and routed experts |
+| `Qwen3_5MoeForConditionalGeneration` (Qwen3.5/3.6, text-only with `--language-model-only`, no DBO) | `AFDQwen3_5MoeForConditionalGeneration`, the role-aware model | each layer's native MoE block: gate, gated shared expert and routed experts |
+| `DeepseekV2ForCausalLM` (DeepSeek-V2-Lite) | `AFDDeepseekV2RoutedExperts`, an FFN-only shell | `model.layers.<i>.mlp` only on MoE layers: gate and routed experts |
+
+Qwen3.5/3.6 F holds the gate and shared expert of vLLM's native block but never
+runs them (about 0.27 GiB per rank for Qwen3.6-35B-A3B).
 
 ## Architecture
 
@@ -38,15 +55,17 @@ method the Worker-path `AFDFFNWorker` loop calls, so the data path, buckets,
 lanes, graphs and DBO order are identical to a `vllm serve` FFN. See the
 [FFN runtime design](../design/module/ffn_runtime.md#runtime-selection).
 
-Compared with a `vllm serve` FFN, F does not allocate the embedding, final
-norm and LM head (about 1.16 GiB per rank for Qwen3-30B-A3B).
+Both the standalone FFN service and the DeepEP M2N `vllm serve` FFN load the
+Qwen3-MoE and DeepSeek-V2 experts-only shells, so F does not allocate the
+embedding, final norm and LM head (about 1.16 GiB per rank for Qwen3-30B-A3B
+and 0.78 GiB per rank for DeepSeek-V2-Lite).
 
 ## Launch
 
 Keep the Attention half of an existing recipe under
-`recipe/gpu/DeepEPM2NAFDConnector/qwen3_30b_a3b/` unchanged and replace only
-the FFN half. Example: 2A2F, graph and DBO on one node, Attention on GPUs 0
-and 1, F on GPUs 2 and 3:
+`recipe/gpu/DeepEPM2NAFDConnector/qwen3_30b_a3b/` or `deepseek_v2_lite/`
+unchanged and replace only the FFN half. Example: 2A2F, graph and DBO on one
+node, Attention on GPUs 0 and 1, F on GPUs 2 and 3:
 
 ```bash
 export VLLM_USE_V2_MODEL_RUNNER=1
@@ -75,6 +94,19 @@ CUDA_VISIBLE_DEVICES=2,3 torchrun --nproc-per-node=2 \
 
 Three ports: the `torchrun` master port (F-only world), the AFD rendezvous
 `afd.port` (equal to Attention's) and the management port base.
+
+With F ranks on several nodes or pods, start one `torchrun` per node holding F
+ranks. Each passes `--nnodes` (those nodes), its `--node-rank` in F rank order
+and `--nproc-per-node` (its F ranks), and they share one `--master-addr`, the
+node holding F rank 0. That node also hosts the M2N rendezvous, so `afd.host`
+names it on every rank of both roles. Each rank listens on the management port
+base plus its local rank. The connector's
+[placement rules](DEEPEP_M2N_CONNECTOR_USER_GUIDE.md#supported-layouts) apply
+unchanged, but not the per-pod `--data-parallel-size-local`,
+`--data-parallel-address`, `--data-parallel-start-rank` or `--headless` flags
+of a [multi-pod `vllm serve`](DEEPEP_M2N_CONNECTOR_USER_GUIDE.md#multi-pod-deployment):
+every service rank keeps the total `--data-parallel-size` and takes its DP rank
+from `RANK`.
 
 Engine options use vLLM's native engine CLI, as for the
 [NPU service](../npu/STANDALONE_FFN_SERVICE.md); the AFD topology, rendezvous
@@ -107,10 +139,10 @@ The handshake fails on both roles when they disagree:
 | `payload_format`, `network`, `bucket_granularity`, `cpu_sync_min_tokens` | `connector_extra_config` | `connector_extra_config` |
 | `num_lanes` | `--enable-dbo` | `--enable-dbo` (an explicit `num_lanes` must agree) |
 | `capacity_tokens_per_rank` | derived or explicit | adopted, or explicit and equal |
-| Hidden size, experts, top-k, BF16 | checkpoint | the same checkpoint files |
+| Hidden size, experts, top-k, weight format | checkpoint | the same checkpoint files |
 
-`expert_backend`, `expert_num_sms`, `num_sms`, `num_qps` and the DeepEP
-timeouts are F-local tuning knobs.
+`--moe-backend`, `expert_num_sms`, `combine_sm_handoff`, `num_sms`,
+`num_qps` and the DeepEP timeouts are F-local tuning knobs.
 
 ### Startup ordering
 
@@ -127,7 +159,8 @@ port; each rank prints its address at start).
 - `/status`: phase, `loaded_experts`/`total_experts` (this rank's experts over
   all layers; vLLM's loader reports no per-expert progress, so both values are
   reported together after loading), `parameter_bytes`, `local_expert_first`/
-  `local_expert_last`, `m2n_paired`, `attn_tp_size`,
+  `local_expert_last`, `payload_format` (as the connector parsed it, from the
+  end of loading), `m2n_paired`, `attn_tp_size`,
   `capacity_tokens_per_rank`, `num_buckets`, `network_hybrid`,
   `compute_ep_world_size`, `num_lanes`, `graph_mode`, `dbo` and
   `completed_batches` (one per control payload, including warmup, capture
