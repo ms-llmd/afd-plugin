@@ -1,0 +1,52 @@
+# AgentX client Job (CPU only), adapted from tools/benchmarks/agentx/k8s/agentx-job.yaml:
+# Lustre paths, CPU-only arm64 node. GPU counts come from configs/hw/gb200.env (8 + 8).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: agentx-afd-high
+  labels: {app: glm53-agentx}
+spec:
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      labels: {app: glm53-agentx}
+    spec:
+      restartPolicy: Never
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - {key: nvidia.com/gpu.product, operator: DoesNotExist}
+                  - {key: kubernetes.io/arch, operator: In, values: [arm64]}
+      containers:
+        - name: agentx
+          image: vllm/vllm-openai:v0.34.0
+          command: ["bash", "-c"]
+          args:
+            - |
+              set -euo pipefail
+              cd /mnt/lustre/user-afd/pd-agentx/src-0cb5320f
+              CONFIG="tools/benchmarks/agentx/$(CONFIG)" exec bash tools/benchmarks/agentx/run_agentx.sh
+          env:
+            - {name: AGENTX_VENV, value: /mnt/lustre/user-afd/pd-agentx/agentx-venv}
+            - {name: HF_HOME, value: /mnt/lustre/user-afd/hf}
+            - {name: TOKENIZER, value: /mnt/lustre/user-afd/hf/hub/models--zai-org--GLM-5.3/snapshots/ba32f8c19c8738e2c57c71798c601d477a7bf844}
+            - {name: CONFIG, value: "configs/afd-high.env"}
+            - {name: HW, value: gb200}
+            - {name: URL, value: "http://glm-proxy:18305"}
+            - {name: RUN_ID, value: "gb200-afd-high"}
+            - {name: RESULT_DIR, value: /mnt/lustre/user-afd/pd-agentx/artifacts}
+            - {name: METRICS_PREFILL, value: "http://glm-prefill-0-0.glm-prefill-0:18301"}
+            - {name: METRICS_DECODE, value: "http://glm-decode-0-1.glm-decode-0:18000"}
+            - {name: OPENBLAS_NUM_THREADS, value: "1"}
+            
+          resources:
+            requests: {cpu: "16", memory: 64Gi}
+            limits: {memory: 120Gi}
+          volumeMounts:
+            - {name: lustre, mountPath: /mnt/lustre}
+      volumes:
+        - name: lustre
+          persistentVolumeClaim: {claimName: <lustre-pvc>}

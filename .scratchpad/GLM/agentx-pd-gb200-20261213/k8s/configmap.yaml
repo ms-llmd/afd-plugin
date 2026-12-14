@@ -1,0 +1,415 @@
+apiVersion: v1
+data:
+  afd_colocation.sh: |
+    # SPDX-License-Identifier: Apache-2.0
+    # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
+    #
+    # Shared launcher of the GPU prefill_decode_colocation recipes: placement
+    # (LAYOUT/POD -> devices and DP flags), the AFD config, the Attention
+    # `vllm serve` and the FFN. The FFN runs as the standalone FFN service under
+    # torchrun (FFN_LAUNCH=faas, the DeepEPM2NAFDConnector default) or as
+    # `vllm serve` (FFN_LAUNCH=worker). A recipe sets the variables below, sources
+    # this file and calls afd_colocation_serve "$@". See recipe/gpu/common/README.md.
+    #
+    # Set by the recipe:
+    #   MODEL_PATH, AFD_CONNECTOR, LAYOUT   model, connector class, default layout
+    #   MODE                                graph (FULL_DECODE_ONLY CUDA graphs of
+    #                                       CUDAGRAPH_CAPTURE_SIZES) or eager
+    #   SERVE_ARGS                          array of model/tuning flags, both roles
+    #                                       (the FFN service gets no request shaping)
+    #   CONNECTOR_CONFIG                    optional connector_extra_config members
+    #   FFN_LAUNCH                          optional; worker where the service
+    #                                       cannot run the recipe (FP8)
+    # Run settings (environment): POD, ATTN_TP, FFN_TP, FFN_LAUNCH, VLLM_ARGS,
+    #   ATTN_ARGS, FFN_ARGS, M2N_EXTRA_CONFIG, DECODE_BENCH, AFD_REPO, HEAD_HOST,
+    #   ATTN_HEAD_HOST, FFN_HEAD_HOST, SERVE_HOST, FFN_STATUS_HOST, AFD_DRY_RUN.
+
+    ATTN_PORT=18000 FFN_PORT=18001 AFD_PORT=6239 ATTN_DP_RPC_PORT=13345 FFN_DP_RPC_PORT=13355
+    # The FFN service's torchrun (F-only) world meets next to the AFD rendezvous.
+    FFN_MASTER_PORT=$((AFD_PORT + 1))
+    # A stopping FFN service releases its DeepEP lanes together with Attention's
+    # workers; without a shutdown timeout vLLM kills those workers at once.
+    ATTN_SHUTDOWN_TIMEOUT_S=10
+
+    # role_dp TP DP_HOST DP_RPC_PORT <ranks per pod>... -> TOTAL, this pod's DP
+    # flags in DP, and in NODES and NODE_RANK the role's pod count and this pod's
+    # index among them. A role spread over pods is led by its first pod; the
+    # others run headless from their start rank (the leader must omit it, or vLLM
+    # selects hybrid load balancing and rejects the headless peers). Headless pods
+    # serve no API, and vLLM rejects --api-server-count > 0 with --headless, so they
+    # get 0 (after SERVE_ARGS, so it overrides a recipe's --api-server-count 1).
+    role_dp() {
+        local tp=$1 host=$2 port=$3 i pods=0 start=0 lead=-1 before=0
+        shift 3
+        local n=("$@")
+        TOTAL=0
+        for i in "${!n[@]}"; do
+            ((n[i])) || continue
+            ((n[i] % tp)) && { echo "TP $tp does not divide ${n[i]} ranks on pod $i" >&2; exit 1; }
+            ((lead < 0)) && lead=$i
+            ((i < K)) && start=$((start + n[i])) before=$((before + 1))
+            pods=$((pods + 1)) TOTAL=$((TOTAL + n[i]))
+        done
+        NODES=$pods NODE_RANK=$before
+        DP=(--tensor-parallel-size "$tp" --data-parallel-size $((TOTAL / tp)))
+        ((pods > 1)) && DP+=(--data-parallel-size-local $((n[K] / tp))
+            --data-parallel-address "$host" --data-parallel-rpc-port "$port")
+        ((pods > 1 && K != lead)) && DP+=(--headless --data-parallel-start-rank $((start / tp))
+            --api-server-count 0)
+        return 0
+    }
+
+    afd_json() {  # The AFD rendezvous runs on the pod that holds FFN rank 0.
+        cat <<JSON
+    {"afd": {"role": "$1", "connector": "${AFD_CONNECTOR}",
+     "host": "${FFN_HEAD_HOST:-${HEAD_HOST:-vllm-ffn-p2p-service}}", "port": ${AFD_PORT},
+     "num_attention_ranks": ${NUM_ATTN}, "num_ffn_ranks": ${NUM_FFN},
+     "compute_gate_on_attention": ${GATE_ON_ATTENTION}, "afd_process_group_timeout_s": 3600${CONNECTOR_CONFIG}}}
+    JSON
+    }
+
+    # service_flags <flag>... -> FLAGS: the flags without Attention's request
+    # shaping (--max-num-seqs, --max-num-batched-tokens, --max-model-len) and
+    # without --api-server-count. The FFN service plans every step and graph
+    # capture from Attention's control payloads, so, as in the E2E harness
+    # (tests/e2e/deployment.py), it gets none, and it runs no API server (its
+    # engine parser rejects the front-end flag).
+    service_flags() {
+        FLAGS=()
+        while (($#)); do
+            case $1 in
+                --max-num-seqs|--max-num-batched-tokens|--max-model-len|--api-server-count)
+                    shift ;;  # and its value
+                --max-num-seqs=*|--max-num-batched-tokens=*|--max-model-len=*|--api-server-count=*) ;;
+                *) FLAGS+=("$1") ;;
+            esac
+            (($#)) && shift
+        done
+        return 0
+    }
+
+    # launch LOG FIRST_GPU NUM_GPUS <command>...
+    launch() {
+        local log=$1 devices
+        devices=$(seq "$2" $(($2 + $3 - 1)) | paste -sd, -)
+        shift 3
+        if [[ -n ${AFD_DRY_RUN:-} ]]; then
+            echo "CUDA_VISIBLE_DEVICES=$devices $(printf '%q ' "$@")> $log"
+        else
+            CUDA_VISIBLE_DEVICES=$devices "$@" > "$log" 2>&1 &
+        fi
+    }
+
+    afd_colocation_serve() {
+        export VLLM_USE_V2_MODEL_RUNNER=1
+        local p
+        case ${MODE:-} in
+            graph) MODE_ARGS=(--max-cudagraph-capture-size "${CUDAGRAPH_CAPTURE_SIZES##*,}"
+                              --compilation-config "{\"cudagraph_mode\": \"FULL_DECODE_ONLY\", \"cudagraph_capture_sizes\": [${CUDAGRAPH_CAPTURE_SIZES}]}")
+                   # The FFN service captures the sizes Attention's payloads ask for.
+                   SERVICE_MODE_ARGS=(--compilation-config "{\"cudagraph_mode\": \"FULL_DECODE_ONLY\"}") ;;
+            eager) MODE_ARGS=(--enforce-eager) SERVICE_MODE_ARGS=(--enforce-eager) ;;
+            *) echo "MODE must be graph or eager, got '${MODE:-}'" >&2; exit 1 ;;
+        esac
+
+        GATE_ON_ATTENTION=true
+        CONNECTOR_CONFIG=${CONNECTOR_CONFIG:-}${M2N_EXTRA_CONFIG:+${CONNECTOR_CONFIG:+, }$M2N_EXTRA_CONFIG}
+        # P2P routes on the FFN and takes no connector_extra_config.
+        [[ $AFD_CONNECTOR == P2pNcclAFDConnector ]] && GATE_ON_ATTENTION=false CONNECTOR_CONFIG=
+        [[ -n $CONNECTOR_CONFIG ]] && CONNECTOR_CONFIG=", \"connector_extra_config\": {${CONNECTOR_CONFIG}}"
+
+        # The FFN service runs DeepEPM2NAFDConnector at FFN TP 1, so that is its
+        # default; any other connector keeps `vllm serve`.
+        local default_launch=worker
+        [[ $AFD_CONNECTOR == DeepEPM2NAFDConnector ]] && default_launch=faas
+        FFN_LAUNCH=${FFN_LAUNCH:-$default_launch}
+        case $FFN_LAUNCH in
+            worker) ;;
+            faas) if [[ $AFD_CONNECTOR != DeepEPM2NAFDConnector ]] || ((${FFN_TP:-1} != 1)); then
+                      echo "FFN_LAUNCH=faas (the FFN service) needs DeepEPM2NAFDConnector and" \
+                           "FFN_TP=1, got $AFD_CONNECTOR and FFN_TP=${FFN_TP:-1}" >&2
+                      exit 1
+                  fi ;;
+            *) echo "FFN_LAUNCH must be faas or worker, got '$FFN_LAUNCH'" >&2; exit 1 ;;
+        esac
+
+        IFS=, read -ra PODS <<<"$LAYOUT"
+        K=${POD:-AFD_0} && K=${K#AFD_}
+        if [[ ! $LAYOUT =~ ^[0-9]+A[0-9]+F(,[0-9]+A[0-9]+F)*$ || ! $K =~ ^[0-9]+$ ]] || ((K >= ${#PODS[@]})); then
+            echo "need LAYOUT=<a>A<f>F[,...] and POD=AFD_<k> in it: LAYOUT=$LAYOUT POD=${POD:-}" >&2
+            exit 1
+        fi
+        NUM_A=() NUM_F=()
+        for p in "${PODS[@]}"; do NUM_A+=("${p%%A*}") && p=${p#*A} && NUM_F+=("${p%F}"); done
+        ((${#PODS[@]} > 1)) || HEAD_HOST=${HEAD_HOST:-127.0.0.1}
+
+        # Extra `vllm serve` flags go last, so they override the defaults.
+        read -ra ARGS <<<"${VLLM_ARGS:-}" && ARGS+=("$@")
+        read -ra ATTN_EXTRA <<<"${ATTN_ARGS:-}"
+        read -ra FFN_EXTRA <<<"${FFN_ARGS:-}"
+        if [[ -n ${DECODE_BENCH:-} ]]; then  # tools/benchmarks is imported from the repository
+            ATTN_EXTRA=(--kv-transfer-config "{\"kv_connector\": \"AFDDecodeBenchConnector\", \"kv_connector_module_path\": \"tools.benchmarks.decode_bench\", \"kv_role\": \"kv_both\", \"kv_connector_extra_config\": ${DECODE_BENCH}}" "${ATTN_EXTRA[@]}")
+            export PYTHONPATH=${AFD_REPO:-$PWD}${PYTHONPATH:+:$PYTHONPATH}
+        fi
+
+        local ffn_host=${FFN_HEAD_HOST:-${HEAD_HOST:-vllm-ffn-dp-service}}
+        role_dp "${FFN_TP:-1}" "$ffn_host" "$FFN_DP_RPC_PORT" "${NUM_F[@]}"
+        FFN_DP=("${DP[@]}") NUM_FFN=$TOTAL FFN_NODES=$NODES FFN_NODE_RANK=$NODE_RANK
+        role_dp "${ATTN_TP:-1}" "${ATTN_HEAD_HOST:-${HEAD_HOST:-vllm-attn-dp-service}}" "$ATTN_DP_RPC_PORT" "${NUM_A[@]}"
+        ATTN_DP=("${DP[@]}") NUM_ATTN=$TOTAL
+
+        # The roles can finish loading minutes apart, hence the 3600 s timeouts.
+        BASE=(--enable-expert-parallel --trust-remote-code --cpu-distributed-timeout-seconds 3600)
+        ENGINE=("${BASE[@]}" "${SERVE_ARGS[@]}" "${MODE_ARGS[@]}")
+        COMMON=("${ENGINE[@]}" --host "${SERVE_HOST:-127.0.0.1}")
+
+        # FFN on this pod's GPUs [0, F), Attention on [F, F + A).
+        local F=${NUM_F[K]} A=${NUM_A[K]} master=127.0.0.1
+        ATTN_STOP=()
+        if [[ $FFN_LAUNCH == faas ]]; then
+            ATTN_STOP=(--shutdown-timeout "$ATTN_SHUTDOWN_TIMEOUT_S")
+            # One torchrun node per pod with FFN GPUs; node 0 is the FFN head. The
+            # service parses vLLM's engine flags and serves its management API
+            # (/status, /ready, /health, /stop) on FFN_PORT + local rank. It stays
+            # on loopback unless FFN_STATUS_HOST opts in: SERVE_HOST opens the API
+            # servers to clients, and /stop stops the FFN.
+            ((FFN_NODES > 1)) && master=$ffn_host
+            # Attention's request shaping stays off the service; FFN_ARGS reach it
+            # as given.
+            service_flags "${BASE[@]}" "${SERVE_ARGS[@]}" "${SERVICE_MODE_ARGS[@]}"
+            local service_engine=("${FLAGS[@]}")
+            service_flags "${ARGS[@]}"
+            local service_extra=("${FLAGS[@]}")
+            FFN_CMD=(torchrun --nproc-per-node="$F" --nnodes="$FFN_NODES" --node-rank="$FFN_NODE_RANK"
+                     --master-addr="$master" --master-port="$FFN_MASTER_PORT"
+                     -m afd_plugin.ffn_faas serve "$MODEL_PATH" --backend gpu-deepep-m2n
+                     --additional-config "$(afd_json ffn)" "${service_engine[@]}"
+                     --status-host "${FFN_STATUS_HOST:-127.0.0.1}" --tensor-parallel-size 1
+                     --data-parallel-size "$NUM_FFN" "${service_extra[@]}" "${FFN_EXTRA[@]}" --status-port "$FFN_PORT")
+        else
+            FFN_CMD=(vllm serve "$MODEL_PATH" --additional-config "$(afd_json ffn)"
+                     "${COMMON[@]}" "${FFN_DP[@]}" "${ARGS[@]}" "${FFN_EXTRA[@]}" --port "$FFN_PORT")
+        fi
+        ((F)) && launch ffn.log 0 "$F" "${FFN_CMD[@]}"
+        ((A)) && launch attn.log "$F" "$A" vllm serve "$MODEL_PATH" --additional-config "$(afd_json attention)" \
+            "${COMMON[@]}" "${ATTN_STOP[@]}" "${ATTN_DP[@]}" "${ARGS[@]}" "${ATTN_EXTRA[@]}" --port "$ATTN_PORT"
+        wait
+    }
+  multipod_pd_fp8.sh: |
+    #!/usr/bin/env bash
+    # SPDX-License-Identifier: Apache-2.0
+    # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
+    #
+    # GLM-5.3 (block-128 FP8) native vLLM prefill/decode disaggregation, no AFD,
+    # one role per pod: ROLE=prefill|decode|proxy. Each instance is one DP x TP1
+    # expert-parallel engine over PODS_PER_INSTANCE pods (POD_INDEX 0 leads). HW
+    # picks the profile: gb200 = 2 pods x 4 GPUs (DP8), h100 = 4 pods x 8 GPUs
+    # (DP32). The control of
+    # DeepEPM2NAFDConnector/glm_5_3/prefill_decode_disaggregation/multipod_pd_afd_fp8.sh,
+    # whose prefill is this recipe's prefill.
+    # Settings and running in pods: recipe/gpu/common/README.md
+    # shellcheck disable=SC1090,SC2034  # the sourced launcher reads these variables
+
+    MODEL_PATH=${MODEL_PATH:-/path/model_weights/GLM-5.3}
+    SERVED_MODEL_NAME=${SERVED_MODEL_NAME:-glm-5.3}
+    PD_ROLES="prefill decode proxy" DECODE_PORT=18303
+    case ${HW:-gb200} in
+        gb200) GPUS_PER_POD=${GPUS_PER_POD:-4} PODS_PER_INSTANCE=${PODS_PER_INSTANCE:-2} ;;
+        h100) GPUS_PER_POD=${GPUS_PER_POD:-8} PODS_PER_INSTANCE=${PODS_PER_INSTANCE:-4} ;;
+        *) echo "HW must be gb200 or h100, got '$HW'" >&2; exit 1 ;;
+    esac
+    MAX_MODEL_LEN=${MAX_MODEL_LEN:-262144}
+
+    # Prefill: identical in multipod_pd_afd_fp8.sh, so both deployments share it.
+    ENGINE_ARGS=(--enable-ep-weight-filter --kv-cache-dtype fp8 --max-model-len "$MAX_MODEL_LEN"
+                 --moe-backend "${MOE_BACKEND:-deep_gemm}" --enable-prefix-caching)
+    PREFILL_ARGS=(--enforce-eager --max-num-seqs "${MAX_NUM_SEQS_PREFILL:-8}"
+                  --max-num-batched-tokens "${MAX_NUM_BATCHED_TOKENS:-16384}"
+                  --gpu-memory-utilization "${GPU_MEMORY_UTILIZATION_PREFILL:-0.90}")
+
+    # Decode: FULL_DECODE_ONLY graphs up to the largest capture size; larger
+    # batches run without a graph.
+    CUDAGRAPH_CAPTURE_SIZES=${CUDAGRAPH_CAPTURE_SIZES:-1,2,4,8}   # ascending
+    DECODE_ARGS=(--max-num-seqs "${MAX_NUM_SEQS_DECODE:-16}"
+                 --gpu-memory-utilization "${GPU_MEMORY_UTILIZATION_DECODE:-0.9}"
+                 --max-cudagraph-capture-size "${CUDAGRAPH_CAPTURE_SIZES##*,}"
+                 --compilation-config "{\"cudagraph_mode\": \"FULL_DECODE_ONLY\", \"cudagraph_capture_sizes\": [${CUDAGRAPH_CAPTURE_SIZES}]}")
+    # A cold load of the 756 GB checkpoint outlasts vLLM's 600 s front-end wait.
+    export VLLM_ENGINE_READY_TIMEOUT_S=${VLLM_ENGINE_READY_TIMEOUT_S:-3600}
+
+    source "${PD_RECIPE_LIB:-$(dirname "${BASH_SOURCE[0]}")/../../../common/pd_multipod.sh}"
+    pd_multipod_serve "$@"
+  pd_multipod.sh: |
+    # SPDX-License-Identifier: Apache-2.0
+    # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
+    #
+    # Shared launcher of the multi-pod GPU prefill/decode recipes: one role per
+    # pod, selected by ROLE:
+    #   prefill  a pod of a native `vllm serve` prefill instance (NIXL KV producer)
+    #   decode   a pod of a native `vllm serve` decode instance (NIXL KV consumer)
+    #   afd      a pod of an AFD decode (LAYOUT entry POD_INDEX), built by
+    #            afd_colocation.sh; Attention is the NIXL KV consumer, the FFN
+    #            holds no KV
+    #   proxy    vLLM's NIXL load-balance proxy (tools/proxy_server.py)
+    # A native instance is one engine over PODS_PER_INSTANCE pods of GPUS_PER_POD
+    # GPUs (DP x TP, expert parallel): pod 0 serves the API, the others run
+    # headless from their DP start rank. A recipe sets the variables below, sources
+    # this file and calls pd_multipod_serve "$@". See recipe/gpu/common/README.md.
+    #
+    # Set by the recipe:
+    #   MODEL_PATH, SERVED_MODEL_NAME  weights and the name clients send
+    #   PD_ROLES                       roles the recipe offers ("prefill decode proxy")
+    #   GPUS_PER_POD, PODS_PER_INSTANCE  native instance shape
+    #   ENGINE_ARGS                    array: flags of every native engine
+    #   PREFILL_ARGS / DECODE_ARGS     arrays: flags of one native role
+    #   DECODE_PORT                    port of the decoders the proxy sends to
+    #   for ROLE=afd: the afd_colocation.sh recipe variables (AFD_CONNECTOR,
+    #   LAYOUT, MODE, CUDAGRAPH_CAPTURE_SIZES, SERVE_ARGS, FFN_ARGS, ...)
+    # Run settings (environment): ROLE, POD_INDEX, TP, LEADER_HOST, NIXL_HOST,
+    #   UCX_TLS, PREFILL_HOSTS, DECODE_HOSTS, VLLM_ARGS, PROXY_ARGS, SERVE_HOST,
+    #   AFD_REPO, AFD_DRY_RUN, and afd_colocation.sh's settings for ROLE=afd.
+    # shellcheck disable=SC1091,SC2034  # afd_colocation.sh reads POD and the recipe's variables
+
+    PD_PREFILL_PORT=18301 PD_NATIVE_DECODE_PORT=18303 PD_PROXY_PORT=18305
+    PD_DP_RPC_PORT=13365 PD_NIXL_PORT=5601
+    PD_LIB_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+
+    pd_die() {
+        echo "pd_multipod: $*" >&2
+        exit 1
+    }
+
+    # pd_run LOG COMMAND...: run COMMAND with its output in LOG and wait for it,
+    # passing SIGTERM/SIGINT on, so that the pod stops when the process does and
+    # the process stops when the pod does. Prints the command under AFD_DRY_RUN.
+    pd_run() {
+        local log=$1 pid rc=0
+        shift
+        if [[ -n ${AFD_DRY_RUN:-} ]]; then
+            echo "$(printf '%q ' "$@")> $log"
+            return 0
+        fi
+        "$@" > "$log" 2>&1 &
+        pid=$!
+        trap 'kill -TERM "$pid" 2> /dev/null' TERM INT
+        wait "$pid" || rc=$?
+        # A trapped signal ends the first wait early; wait for the process itself.
+        while kill -0 "$pid" 2> /dev/null; do wait "$pid" || rc=$?; done
+        return "$rc"
+    }
+
+    # pd_nixl_host -> NIXL_HOST: this pod's address as the KV peers reach it.
+    pd_nixl_host() {
+        if [[ -z ${NIXL_HOST:-} && -z ${AFD_DRY_RUN:-} ]]; then
+            NIXL_HOST=$(hostname -i 2> /dev/null | awk '{print $1}')
+        fi
+        NIXL_HOST=${NIXL_HOST:-pod-ip}
+        [[ $NIXL_HOST == 127.* ]] && pd_die "NIXL_HOST is $NIXL_HOST; KV peers in other pods cannot reach it, set NIXL_HOST to the pod IP"
+        return 0
+    }
+
+    # pd_dp_flags -> DP: this pod's parallelism flags within its native instance.
+    pd_dp_flags() {
+        local tp=${TP:-1} g=$GPUS_PER_POD n=$PODS_PER_INSTANCE k=$POD_INDEX ranks
+        [[ $g =~ ^[1-9][0-9]*$ && $n =~ ^[1-9][0-9]*$ ]] || pd_die "GPUS_PER_POD and PODS_PER_INSTANCE must be positive, got '$g' and '$n'"
+        ((k < n)) || pd_die "POD_INDEX $k is outside an instance of $n pods"
+        ((g % tp == 0)) || pd_die "TP $tp does not divide GPUS_PER_POD $g"
+        ranks=$((g / tp))
+        DP=(--tensor-parallel-size "$tp" --data-parallel-size $((n * ranks)))
+        if ((n > 1)); then
+            [[ -n ${LEADER_HOST:-} ]] || pd_die "an instance over $n pods needs LEADER_HOST, the address of its pod 0"
+            DP+=(--data-parallel-size-local "$ranks" --data-parallel-address "$LEADER_HOST"
+                 --data-parallel-rpc-port "$PD_DP_RPC_PORT")
+            # The leader must not get a start rank, or vLLM selects hybrid load
+            # balancing and rejects the headless peers.
+            ((k > 0)) && DP+=(--headless --data-parallel-start-rank $((k * ranks)))
+        fi
+        return 0
+    }
+
+    # pd_native_serve ROLE "$@": this pod of a native prefill or decode instance.
+    pd_native_serve() {
+        local role=$1 port kv extra devices
+        shift
+        if [[ $role == prefill ]]; then
+            port=$PD_PREFILL_PORT kv=kv_producer
+            ROLE_ARGS=("${PREFILL_ARGS[@]}")
+        else
+            port=$PD_NATIVE_DECODE_PORT kv=kv_consumer
+            ROLE_ARGS=("${DECODE_ARGS[@]}")
+        fi
+        pd_dp_flags
+        read -ra extra <<< "${VLLM_ARGS:-}"
+        devices=$(seq 0 $((GPUS_PER_POD - 1)) | paste -sd, -)
+        # vLLM offsets the NIXL side-channel port by the DP rank.
+        PD_ENV=(CUDA_VISIBLE_DEVICES="$devices" VLLM_USE_V2_MODEL_RUNNER=1
+                VLLM_NIXL_SIDE_CHANNEL_HOST="$NIXL_HOST" VLLM_NIXL_SIDE_CHANNEL_PORT="$PD_NIXL_PORT")
+        [[ -n ${UCX_TLS:-} ]] && PD_ENV+=(UCX_TLS="$UCX_TLS")
+        pd_run "$role.log" env "${PD_ENV[@]}" vllm serve "$MODEL_PATH" --served-model-name "$SERVED_MODEL_NAME" \
+            --enable-expert-parallel --trust-remote-code --cpu-distributed-timeout-seconds 3600 \
+            "${ENGINE_ARGS[@]}" "${ROLE_ARGS[@]}" "${DP[@]}" \
+            --kv-transfer-config "{\"kv_connector\": \"NixlConnector\", \"kv_role\": \"$kv\"}" \
+            --host "${SERVE_HOST:-0.0.0.0}" --port "$port" "${extra[@]}" "$@"
+    }
+
+    # pd_afd_serve "$@": this pod's LAYOUT entry of an AFD decode. Attention gets
+    # the NIXL consumer config and the served model name; the FFN gets neither.
+    pd_afd_serve() {
+        POD=AFD_$POD_INDEX SERVE_HOST=${SERVE_HOST:-0.0.0.0}
+        export VLLM_NIXL_SIDE_CHANNEL_HOST=$NIXL_HOST VLLM_NIXL_SIDE_CHANNEL_PORT=$PD_NIXL_PORT
+        [[ -n ${UCX_TLS:-} ]] && export UCX_TLS
+        # afd_colocation.sh splits ATTN_ARGS on whitespace: the JSON has no spaces.
+        ATTN_ARGS="--served-model-name $SERVED_MODEL_NAME --kv-transfer-config {\"kv_connector\":\"NixlConnector\",\"kv_role\":\"kv_consumer\"} ${ATTN_ARGS:-}"
+        source "$PD_LIB_DIR/afd_colocation.sh"
+        afd_colocation_serve "$@"
+    }
+
+    # pd_backends DEFAULT_PORT ENTRY... -> HOSTS, PORTS: proxy backends given as
+    # host or host:port.
+    pd_backends() {
+        local default=$1 entry
+        shift
+        HOSTS=() PORTS=()
+        for entry; do
+            HOSTS+=("${entry%%:*}")
+            if [[ $entry == *:* ]]; then PORTS+=("${entry##*:}"); else PORTS+=("$default"); fi
+        done
+    }
+
+    pd_proxy_serve() {
+        local repo prefill_hosts prefill_ports extra entries
+        repo=${AFD_REPO:-$(cd "$PD_LIB_DIR/../../.." && pwd)}
+        read -ra entries <<< "${PREFILL_HOSTS:?set PREFILL_HOSTS to the prefill instance leaders}"
+        pd_backends "$PD_PREFILL_PORT" "${entries[@]}"
+        prefill_hosts=("${HOSTS[@]}") prefill_ports=("${PORTS[@]}")
+        read -ra entries <<< "${DECODE_HOSTS:?set DECODE_HOSTS to the decode instance leaders}"
+        pd_backends "$DECODE_PORT" "${entries[@]}"
+        read -ra extra <<< "${PROXY_ARGS:-}"
+        pd_run proxy.log "${PYTHON:-python3}" "$repo/tools/proxy_server.py" \
+            --host "${SERVE_HOST:-0.0.0.0}" --port "$PD_PROXY_PORT" \
+            --prefiller-hosts "${prefill_hosts[@]}" --prefiller-ports "${prefill_ports[@]}" \
+            --decoder-hosts "${HOSTS[@]}" --decoder-ports "${PORTS[@]}" "${extra[@]}"
+    }
+
+    pd_multipod_serve() {
+        local role=${ROLE:-}
+        [[ -n $role && " $PD_ROLES " == *" $role "* ]] || pd_die "ROLE must be one of: $PD_ROLES; got '$role'"
+        POD_INDEX=${POD_INDEX:-0}
+        [[ $POD_INDEX =~ ^[0-9]+$ ]] || pd_die "POD_INDEX must be a whole number, got '$POD_INDEX'"
+        case $role in
+            proxy) pd_proxy_serve ;;
+            afd) pd_nixl_host && pd_afd_serve "$@" ;;
+            prefill|decode) pd_nixl_host && pd_native_serve "$role" "$@" ;;
+        esac
+    }
+  recipe.sh: |
+    #!/usr/bin/env bash
+    # Cluster environment for the unchanged recipe (mounted next to it as multipod_pd_fp8.sh).
+    # The GB200 trays expose four active 400G InfiniBand ports (mlx5_0/1/3/4) and an Ethernet NIC
+    # (mlx5_2) that has no RoCE GID inside the pod; UCX failing to open mlx5_2 aborts NIXL backend
+    # creation (NIXL_ERR_BACKEND), so restrict UCX to the InfiniBand ports.
+    export UCX_NET_DEVICES=${UCX_NET_DEVICES:-mlx5_0:1,mlx5_1:1,mlx5_3:1,mlx5_4:1}
+    exec bash /recipe/multipod_pd_fp8.sh "$@"
+kind: ConfigMap
+metadata:
+  name: glm53pd-recipe

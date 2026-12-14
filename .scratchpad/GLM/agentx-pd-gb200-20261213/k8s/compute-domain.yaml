@@ -1,0 +1,9 @@
+apiVersion: resource.nvidia.com/v1beta1
+kind: ComputeDomain
+metadata:
+  name: glm53pd-cd
+spec:
+  numNodes: 4
+  channel:
+    resourceClaimTemplate:
+      name: glm53pd-claim

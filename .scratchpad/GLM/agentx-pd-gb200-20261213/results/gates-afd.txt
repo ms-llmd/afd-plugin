@@ -1,0 +1,10 @@
+gate2 prefill /v1/models -> ['glm-5.3'] PASS
+gate2 decode /v1/models -> ['glm-5.3'] PASS
+gate3 proxy /v1/models -> ['glm-5.3'] PASS
+gate4 answer='The user has started a sentence: "The capital of France is" — this appears to be an incomplete prompt, likely asking me ' prefill success 0->1 decode 0->1 PASS
+gate5 32/32 ok, decode external_kv_transfer tokens 17->785 PASS
+gate6 131072-token prompt: prefill-only 8.02s, proxy TTFT 7.58s, difference -0.45s PASS
+gate7 decode kv_cache_usage_perc max over engines after 30 s idle = 0.0000 PASS
+coherence 'What is the capital of France? Answer in' -> 'The user is asking a simple factual question: what is the capital of France? They want the answer in one sentence.\n\nThe capital of France is Paris. This is a st'
+coherence 'A train travels 180 km in 2 hours and th' -> 'Total distance = 180 + 120 = 300 km\nTotal time = 2 + 1.5 = 3.5 hours\nAverage speed = 300 / 3.5 = 85.714... km/h ≈ 85.71 km/h\n\nLet me compute: 300/3.5 = 600/7 = '
+coherence 'Write a Python function that returns the' -> 'The user wants a Python function that returns the n-th Fibonacci number iteratively. They said "Only the code." So I should just provide the code, no explanatio'

@@ -1,0 +1,53 @@
+# vLLM NIXL proxy (ROLE=proxy of the recipe) on a CPU-only node.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: glm-proxy
+  labels: {app: glm53-proxy}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: glm53-proxy}
+  template:
+    metadata:
+      labels: {app: glm53-proxy}
+    spec:
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions: [{key: nvidia.com/gpu.product, operator: DoesNotExist}]
+      containers:
+        - name: proxy
+          image: vllm/vllm-openai:v0.34.0
+          command: ["bash", "-c"]
+          args:
+            - |
+              W=/mnt/lustre/user-afd/pd-agentx/runs/proxy/$(date -u +%Y%m%dT%H%M%SZ)
+              mkdir -p "$W" && cd "$W" && exec bash /recipe/recipe.sh
+          env:
+            - {name: ROLE, value: proxy}
+            - {name: AFD_REPO, value: /mnt/lustre/user-afd/pd-agentx/src-0cb5320f}
+            - {name: PD_RECIPE_LIB, value: /recipe/pd_multipod.sh}
+            - {name: PREFILL_HOSTS, value: "glm-prefill-0-0.glm-prefill-0"}
+            - {name: DECODE_HOSTS, value: "glm-decode-0-0.glm-decode-0"}
+            - {name: PROXY_ARGS, value: "--workers 4"}
+          ports: [{name: http, containerPort: 18305}]
+          resources:
+            requests: {cpu: "8", memory: 16Gi}
+          volumeMounts:
+            - {name: recipe, mountPath: /recipe}
+            - {name: lustre, mountPath: /mnt/lustre}
+      volumes:
+        - name: recipe
+          configMap: {name: glm53pd-recipe}
+        - name: lustre
+          persistentVolumeClaim: {claimName: <lustre-pvc>}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: glm-proxy
+spec:
+  selector: {app: glm53-proxy}
+  ports: [{name: http, port: 18305, targetPort: 18305}]

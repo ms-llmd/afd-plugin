@@ -1,0 +1,82 @@
+# One native GLM-5.3 P/D instance (ROLE=prefill|decode): DP8 over 2 GB200 trays.
+# Adapted from the Task 1 engine-statefulset.yaml: Lustre mount, per-pod log dir on Lustre,
+# rack placement by podAffinity on nvidia.com/gpu.clique, CPU/memory requests, no priorityClassName.
+apiVersion: v1
+kind: Service
+metadata:
+  name: ${NAME}
+  labels: {app: glm53-pd}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: {app: glm53-pd, group: ${NAME}}
+  ports: [{name: http, port: ${PORT}}]
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: ${NAME}
+  labels: {app: glm53-pd, role: ${ROLE}}
+spec:
+  serviceName: ${NAME}
+  replicas: 2
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels: {app: glm53-pd, group: ${NAME}}
+  template:
+    metadata:
+      labels: {app: glm53-pd, role: ${ROLE}, group: ${NAME}}
+    spec:
+      affinity:
+        podAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector: {matchLabels: {app: glm53-pd}}
+              topologyKey: nvidia.com/gpu.clique
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector: {matchLabels: {app: glm53-pd}}
+              topologyKey: kubernetes.io/hostname
+      terminationGracePeriodSeconds: 60
+      containers:
+        - name: engine
+          image: vllm/vllm-openai:v0.34.0
+          command: ["bash", "-c"]
+          args:
+            - |
+              set -e
+              W=/mnt/lustre/user-afd/pd-agentx/runs/$(hostname)/$(date -u +%Y%m%dT%H%M%SZ)
+              mkdir -p "$W" "$DG_JIT_CACHE_DIR" "$HF_MODULES_CACHE" && cd "$W"
+              ln -sfn "$W" "$(dirname "$W")/latest"
+              exec bash /recipe/recipe.sh
+          env:
+            - {name: ROLE, value: ${ROLE}}
+            - name: POD_INDEX
+              valueFrom: {fieldRef: {fieldPath: "metadata.labels['apps.kubernetes.io/pod-index']"}}
+            - name: NIXL_HOST
+              valueFrom: {fieldRef: {fieldPath: status.podIP}}
+            - {name: LEADER_HOST, value: "${NAME}-0.${NAME}"}
+            - {name: HW, value: gb200}
+            - {name: MODEL_PATH, value: /mnt/lustre/user-afd/hf/hub/models--zai-org--GLM-5.3/snapshots/ba32f8c19c8738e2c57c71798c601d477a7bf844}
+            - {name: AFD_REPO, value: /mnt/lustre/user-afd/pd-agentx/src-0cb5320f}
+            - {name: PD_RECIPE_LIB, value: /recipe/pd_multipod.sh}
+            - {name: HF_HOME, value: /mnt/lustre/user-afd/hf}
+            - {name: HF_HUB_OFFLINE, value: "1"}
+            - {name: HF_MODULES_CACHE, value: /tmp/hf_modules}
+            - {name: DG_JIT_CACHE_DIR, value: /mnt/lustre/user-afd/pd-agentx/jit/deep_gemm}
+            - {name: OPENBLAS_NUM_THREADS, value: "1"}
+          resources:
+            requests: {cpu: "64", memory: 512Gi}
+            limits: {nvidia.com/gpu: 4, cpu: "128", memory: 900Gi}
+            claims: [{name: compute-domain-channel}]
+          volumeMounts:
+            - {name: recipe, mountPath: /recipe}
+            - {name: lustre, mountPath: /mnt/lustre}
+            - {name: dshm, mountPath: /dev/shm}
+      resourceClaims: [{name: compute-domain-channel, resourceClaimTemplateName: glm53pd-claim}]
+      volumes:
+        - name: recipe
+          configMap: {name: glm53pd-recipe}
+        - name: lustre
+          persistentVolumeClaim: {claimName: <lustre-pvc>}
+        - name: dshm
+          emptyDir: {medium: Memory, sizeLimit: 64Gi}

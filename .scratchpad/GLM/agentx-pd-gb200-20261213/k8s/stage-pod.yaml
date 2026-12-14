@@ -1,0 +1,24 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: glm53pd-stage
+  labels: {app: glm53pd-stage}
+spec:
+  restartPolicy: Never
+  affinity:
+    nodeAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        nodeSelectorTerms:
+          - matchExpressions:
+              - {key: nvidia.com/gpu.product, operator: DoesNotExist}
+              - {key: kubernetes.io/arch, operator: In, values: [arm64]}
+  containers:
+    - name: main
+      image: vllm/vllm-openai:v0.34.0
+      command: ["sleep", "infinity"]
+      resources:
+        requests: {cpu: "8", memory: 32Gi}
+        limits: {memory: 64Gi}
+      volumeMounts: [{name: lustre, mountPath: /mnt/lustre}]
+  volumes:
+    - {name: lustre, persistentVolumeClaim: {claimName: <lustre-pvc>}}
