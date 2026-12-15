@@ -60,7 +60,7 @@ def recipe_id(recipe: Path) -> str:
 def test_recipe_sets_are_found() -> None:
     assert QWEN3_GRAPH in BF16_M2N_RECIPES and len(BF16_M2N_RECIPES) >= 10
     assert P2P_QWEN3 in WORKER_RECIPES and len(WORKER_RECIPES) >= 14
-    assert len(GEMMA4_RECIPES) == 2
+    assert len(GEMMA4_RECIPES) == 3
 
 
 @pytest.mark.parametrize("recipe", BF16_M2N_RECIPES, ids=recipe_id)

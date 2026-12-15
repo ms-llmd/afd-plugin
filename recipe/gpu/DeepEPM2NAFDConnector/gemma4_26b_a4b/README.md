@@ -6,8 +6,9 @@ lists what is specific to the model.
 
 ```text
 prefill_decode_colocation/
-├── 2a2f_eager_dp2tp1.sh   # eager, FFN DP2/TP1, Attention DP2/TP1
-└── 2a2f_graph_dp2tp1.sh   # graph, FFN DP2/TP1, Attention DP2/TP1
+├── 2a2f_eager_dp2tp1.sh       # eager, FFN DP2/TP1, Attention DP2/TP1
+├── 2a2f_graph_dp2tp1.sh       # graph, FFN DP2/TP1, Attention DP2/TP1
+└── 2a2f_graph_dbo_dp2tp1.sh   # graph + DBO, FFN DP2/TP1, Attention DP2/TP1
 ```
 
 ## Defaults
@@ -24,7 +25,7 @@ prefill_decode_colocation/
 | `CUDAGRAPH_CAPTURE_SIZES` | 8,16,32,64 |
 | Payload | BF16 (no `connector_extra_config`); the FFN runs vLLM's Triton experts |
 
-The Gemma 4 E2E cases (`afd-deepep-m2n-faas-{eager,graph}-2a2f` in
+The Gemma 4 E2E cases (`afd-deepep-m2n-faas-{eager,graph,graph-dbo}-2a2f` in
 [`tests/e2e`](../../../../tests/e2e/README.md)) use the same model flags with
 the harness's batch and capture sizes.
 
@@ -38,5 +39,5 @@ the harness's batch and capture sizes.
 
 ## Limitations
 
-- Text model only, Attention TP1, no DBO; see the connector guide for the full
-  list of requirements.
+- Text model only, Attention TP1; see the connector guide for the full list of
+  requirements.

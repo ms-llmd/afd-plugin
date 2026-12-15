@@ -82,7 +82,7 @@ operator tests, benchmarks, and performance tests are outside this scope.
 ## Structure
 
 Single-deployment pytest entries use model-local `cases.py` builders for all
-70 existing definitions: 57 CUDA and 13 NPU. Stable node IDs and the 16
+71 existing definitions: 58 CUDA and 13 NPU. Stable node IDs and the 16
 existing CI selections stay unchanged. Collection reads IDs only. Builders
 resolve checkpoint-dependent profile settings inside the runner subprocess;
 the common `case_main` receives each model builder explicitly.
@@ -281,7 +281,7 @@ FFN service IDs even on NPU; NPU runs select the P2P entry or
 explicit node IDs. The local-only TP2 Graph + DBO case is outside the seven-case
 ready/merge CI gate. Qwen3.6 MoE's DeepEP M2N and standalone FFN service entries
 add three GPU-only cases each. Gemma 4 MoE adds native eager and graph
-controls and two GPU-only standalone FFN service cases, with no `vllm serve`
+controls and three GPU-only standalone FFN service cases, with no `vllm serve`
 M2N case. Every DeepEP M2N case has a standalone FFN
 service twin (`afd-deepep-m2n-faas-*`); the `vllm serve` M2N cases remain for
 comparison until the GPU FFN Worker path is removed

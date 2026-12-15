@@ -373,8 +373,6 @@ def test_ffn_shell_builds_and_loads_only_the_experts(cpu_m2n):
         ("afd.connector", "P2pNcclAFDConnector", "requires DeepEPM2NAFDConnector"),
         ("vllm.model_config.hf_text_config.num_experts", None, "MoE checkpoint"),
         ("vllm.parallel_config.tensor_parallel_size", 2, "tensor_parallel_size=1"),
-        ("vllm.parallel_config.enable_dbo", True, "DBO"),
-        ("vllm.parallel_config.use_ubatching", True, "DBO"),
         ("vllm.quant_config", SimpleNamespace(), "unquantized"),
         ("vllm.speculative_config", SimpleNamespace(), "speculative decoding"),
         ("vllm.lora_config", SimpleNamespace(), "LoRA"),
@@ -384,8 +382,6 @@ def test_ffn_shell_builds_and_loads_only_the_experts(cpu_m2n):
         "p2p",
         "dense-checkpoint",
         "attention-tp2",
-        "dbo",
-        "ubatching",
         "quantized",
         "speculative",
         "lora",
@@ -401,9 +397,7 @@ def test_unsupported_modes_fail_closed(
         afd=SimpleNamespace(connector=DEEPEP_M2N_CONNECTOR),
         vllm=SimpleNamespace(
             model_config=SimpleNamespace(hf_text_config=_text_config()),
-            parallel_config=SimpleNamespace(
-                tensor_parallel_size=1, enable_dbo=False, use_ubatching=False
-            ),
+            parallel_config=SimpleNamespace(tensor_parallel_size=1),
             quant_config=None,
             speculative_config=None,
             lora_config=None,

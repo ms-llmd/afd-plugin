@@ -18,7 +18,7 @@ Qwen3-30B-A3B provide `2a2f_{eager,graph,graph_dbo}_dp2tp1.sh` plus
 DBO recipes plus `multipod_4a1f_4a1f_dbo.sh`. DeepSeek-V2-Lite also provides
 `2p1a1f_{eager,graph}_dbo.sh`, prefill/decode disaggregation with the FFN on
 the standalone FFN service. Gemma 4 26B-A4B provides
-`2a2f_{eager,graph}_dp2tp1.sh` for its text model. Each model README lists its
+`2a2f_{eager,graph,graph_dbo}_dp2tp1.sh` for its text model. Each model README lists its
 exact filenames and defaults.
 
 ```text

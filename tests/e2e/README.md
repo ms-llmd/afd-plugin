@@ -1,9 +1,9 @@
 # End-to-End Tests
 
 Hardware E2E suites for DeepSeek-V2-Lite (GPU/NPU), Qwen3 MoE (GPU), Qwen3.6
-MoE and Gemma 4 MoE (CUDA text-only), and DeepSeek-V4-Flash (CUDA/NPU). All 78
-single-deployment definitions (57 CUDA: 22 V2-Lite, 14 Qwen3 MoE, 9 Qwen3.6
-MoE, 4 Gemma 4, 8 DSV4 Flash; 21 NPU: 7 V2-Lite, 2 DSV4 Async CAM, 3 DSV4 Sync
+MoE and Gemma 4 MoE (CUDA text-only), and DeepSeek-V4-Flash (CUDA/NPU). All 79
+single-deployment definitions (58 CUDA: 22 V2-Lite, 14 Qwen3 MoE, 9 Qwen3.6
+MoE, 5 Gemma 4, 8 DSV4 Flash; 21 NPU: 7 V2-Lite, 2 DSV4 Async CAM, 3 DSV4 Sync
 CAMP2P, 1 DSV4.1 sync watch, 8 DSV4 Async Mega) plus 16 GPU multi-pod entries
 use model-local Case builders; CI selects 16 existing node IDs across
 ready/merge (7) and weekly (9) gates, while the DSV4.1 watch is a
@@ -122,9 +122,10 @@ All cases run 2A2F with `compute_gate_on_attention=true`:
 - **Qwen3.6-35B-A3B** (`test_qwen3_6_deepep_m2n` and
   `test_qwen3_6_deepep_m2n_ffn_service`) runs eager, graph, and graph-tp2
   text-only (`--language-model-only`), without DBO (GDN DBO is unsupported).
-- **Gemma 4 26B-A4B** (`test_gemma4_deepep_m2n_ffn_service`) runs eager and
-  graph text-only (`--hf-overrides '{"architectures": ["Gemma4ForCausalLM"]}'`)
-  on the FFN service only, without DBO or Attention TP2; `test_gemma4` runs
+- **Gemma 4 26B-A4B** (`test_gemma4_deepep_m2n_ffn_service`) runs eager, graph
+  and graph + DBO text-only
+  (`--hf-overrides '{"architectures": ["Gemma4ForCausalLM"]}'`)
+  on the FFN service only, without Attention TP2; `test_gemma4` runs
   its native `baseline-{eager,graph}` controls. Every case passes
   `--attention-backend TRITON_ATTN`: on H100, vLLM 0.34's default FA4 attention
   corrupts Gemma 4 output even without AFD. The baselines drop the preset's

@@ -10,6 +10,7 @@ from dataclasses import replace
 from tests.e2e.case import (
     Case,
     CaseEnvironment,
+    DboConfig,
     FfnService,
     Gsm8kSettings,
     Gsm8kTask,
@@ -28,6 +29,7 @@ SCENARIOS = (
 DEEPEP_M2N_FFN_SERVICE_SCENARIOS = (
     "afd-deepep-m2n-faas-eager-2a2f",
     "afd-deepep-m2n-faas-graph-2a2f",
+    "afd-deepep-m2n-faas-graph-dbo-2a2f",
 )
 FFN_SERVICE_BACKEND = "gpu-deepep-m2n"
 # The checkpoint names the multimodal class; every role serves the text model.
@@ -40,6 +42,10 @@ TEXT_ONLY_ARGS = (
 ATTENTION_BACKEND_ARGS = ("--attention-backend", "TRITON_ATTN")
 GSM8K_SAMPLES = 7
 GSM8K_THRESHOLD = 0.27
+DBO_CONCURRENCY = 12
+DBO_MINIMUM_SAMPLES = 2 * DBO_CONCURRENCY
+DBO_DECODE_THRESHOLD = 2
+DBO_PREFILL_THRESHOLD = 8
 CAPTURE_SIZE = 8
 MAX_MODEL_LEN = 4096
 
@@ -47,14 +53,15 @@ MAX_MODEL_LEN = 4096
 def build_case(case_id: str, environment: CaseEnvironment) -> Case:
     if environment.device_backend != "gpu":
         raise ValueError("Gemma 4 CUDA E2E requires the gpu backend")
-    # baseline, graph, Attention DP, FFN ranks
+    # baseline, graph, DBO, Attention DP, FFN ranks
     profiles = {
-        "baseline-eager": (True, False, 4, 0),
-        "baseline-graph": (True, True, 4, 0),
-        "afd-deepep-m2n-faas-eager-2a2f": (False, False, 2, 2),
-        "afd-deepep-m2n-faas-graph-2a2f": (False, True, 2, 2),
+        "baseline-eager": (True, False, False, 4, 0),
+        "baseline-graph": (True, True, False, 4, 0),
+        "afd-deepep-m2n-faas-eager-2a2f": (False, False, False, 2, 2),
+        "afd-deepep-m2n-faas-graph-2a2f": (False, True, False, 2, 2),
+        "afd-deepep-m2n-faas-graph-dbo-2a2f": (False, True, True, 2, 2),
     }
-    baseline, graph, attention_dp, ffn_ranks = profiles[case_id]
+    baseline, graph, dbo, attention_dp, ffn_ranks = profiles[case_id]
     execution = DECODE_GRAPH if graph else EAGER
     deployment = execution.deployment(
         backend="gpu",
@@ -62,6 +69,7 @@ def build_case(case_id: str, environment: CaseEnvironment) -> Case:
         ffn=None if baseline else (ffn_ranks, 1),
         connector=None if baseline else "DeepEPM2NAFDConnector",
         compute_gate_on_attention=not baseline,
+        dbo=DboConfig(DBO_DECODE_THRESHOLD, DBO_PREFILL_THRESHOLD) if dbo else None,
         capture_size=CAPTURE_SIZE,
     )
     if baseline:
@@ -92,11 +100,13 @@ def build_case(case_id: str, environment: CaseEnvironment) -> Case:
                 "evaluation",
                 Gsm8kTask(
                     Gsm8kSettings(
-                        sample_limit=GSM8K_SAMPLES,
+                        sample_limit=DBO_MINIMUM_SAMPLES if dbo else GSM8K_SAMPLES,
                         threshold=GSM8K_THRESHOLD,
+                        num_concurrent=DBO_CONCURRENCY if dbo else None,
+                        minimum_samples=DBO_MINIMUM_SAMPLES if dbo else 1,
                     )
                 ),
-                (Mrv2Check(("attention", "ffn"), graph=True),)
+                (Mrv2Check(("attention", "ffn"), graph=True, dbo=dbo),)
                 if not baseline and graph
                 else (),
             ),

@@ -74,8 +74,6 @@ def _validate_supported_config(
     # rank > 0 as TP padding.
     if parallel_config.tensor_parallel_size > 1:
         raise RuntimeError("AFD Gemma 4 requires tensor_parallel_size=1")
-    if parallel_config.enable_dbo or parallel_config.use_ubatching:
-        raise RuntimeError("AFD Gemma 4 does not support DBO/ubatching yet")
     if vllm_config.quant_config is not None:
         raise RuntimeError("AFD Gemma 4 supports unquantized checkpoints only")
     reject_unsupported_features(vllm_config, "Gemma 4", "speculative decoding", "LoRA")
