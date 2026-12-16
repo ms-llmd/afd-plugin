@@ -168,8 +168,8 @@ class CPUExperts(FusedMoEExpertsModular):
 
 
 class CPUStandardExperts(CPUExperts):
-    """A kernel in vLLM's ``Standard`` format (Marlin, CUTLASS): every id must
-    be a valid expert; the expert map marks the ones held elsewhere."""
+    """A kernel in vLLM's ``Standard`` format (Marlin): every id must be a
+    valid expert; the expert map marks the ones held elsewhere."""
 
     @staticmethod
     def activation_format() -> FusedMoEActivationFormat:
@@ -182,6 +182,11 @@ class CPUStandardExperts(CPUExperts):
 
 class CPUOtherStandardExperts(CPUStandardExperts):
     """A Standard kernel off the allow-list (a subclass of an allowed one)."""
+
+
+class CPUUnmaskedExperts(CPUExperts):
+    """A PaddedStandard kernel on the block-list (vLLM's TritonWNA16Experts:
+    a subclass of an accepted kernel that sums the routes it skipped)."""
 
 
 class CPUHummingExperts(CPUExperts, HummingExpertsBase):
@@ -200,6 +205,17 @@ def standard_experts_allowed(monkeypatch):
         routed_experts,
         "STANDARD_EXPERTS",
         routed_experts.STANDARD_EXPERTS | {name},
+    )
+
+
+@pytest.fixture
+def unmasked_experts_blocked(monkeypatch):
+    """Put the CPU unmasked kernel on the FFN's PaddedStandard block-list."""
+    name = f"{CPUUnmaskedExperts.__module__}.{CPUUnmaskedExperts.__qualname__}"
+    monkeypatch.setattr(
+        routed_experts,
+        "UNMASKED_PADDED_EXPERTS",
+        routed_experts.UNMASKED_PADDED_EXPERTS | {name},
     )
 
 
@@ -459,7 +475,7 @@ def test_kernels_get_the_ids_map_and_prefix_sum_of_their_vllm_contract(
     - ``PaddedStandard`` (vLLM's DeepEP V2 receive): global ids (local slot +
       the rank's first expert), ``-1`` for routes elsewhere and rows past the
       received count, the layer's own expert map and expert count.
-    - ``Standard`` (Marlin, CUTLASS): every id a valid expert; inactive routes
+    - ``Standard`` (Marlin): every id a valid expert; inactive routes
       and padding rows go to a sentinel expert ``E``, which one extra map entry
       sends to ``-1``.
     - One FFN rank (2A1F, no EP): vLLM builds no map; global ids equal the
@@ -509,24 +525,27 @@ class CPUBatchedExperts(CPUExperts):
     [
         ("other-standard", "PaddedStandard rows .*--moe-backend"),
         ("batched", "PaddedStandard rows .*--moe-backend"),
+        ("unmasked", "vllm-project/vllm#54083.*--moe-backend"),
         ("monolithic", "moe-backend"),
         ("none", "moe-backend"),
     ],
 )
 def test_layers_without_a_kernel_for_received_rows_fail_naming_the_backend(
-    standard_experts_allowed, kernel, message
+    standard_experts_allowed, unmasked_experts_blocked, kernel, message
 ):
     """A ``Standard`` kernel off the allow-list (matched by exact class), a
-    batched kernel, a monolithic kernel or none fails at startup, naming
-    ``--moe-backend``.
+    batched kernel, a blocked PaddedStandard kernel (its vLLM bug cited), a
+    monolithic kernel or none fails at startup, naming ``--moe-backend``.
 
     Why: received rows are padded, and only the kernels that take padded
-    rows or are listed are known to run on them correctly; a monolithic
-    kernel would route the already-routed rows again.
+    rows or are listed are known to run on them correctly; a kernel that sums
+    the routes it skipped adds stale rows with no error; a monolithic kernel
+    would route the already-routed rows again.
     """
     kernel_cls = {
         "other-standard": CPUOtherStandardExperts,
         "batched": CPUBatchedExperts,
+        "unmasked": CPUUnmaskedExperts,
     }.get(kernel, CPUExperts)
     layer = _routed_experts(_cpu_experts(kernel_cls), monolithic=kernel == "monolithic")
     if kernel == "none":
@@ -540,11 +559,19 @@ def test_the_standard_allow_list_names_vllm_kernel_classes():
     """Why: a renamed or moved vLLM class would silently drop off the list."""
     for name in routed_experts.STANDARD_EXPERTS:
         module, cls_name = name.rsplit(".", 1)
-        try:
-            kernel_cls = getattr(importlib.import_module(module), cls_name)
-        except ImportError as error:
-            pytest.skip(f"{module} needs an optional package: {error}")
+        kernel_cls = getattr(importlib.import_module(module), cls_name)
         assert kernel_cls.activation_format() == FusedMoEActivationFormat.Standard, name
+
+
+def test_the_unmasked_block_list_names_vllm_padded_kernel_classes():
+    """Why: a renamed or moved vLLM class would silently drop off the list
+    and run again on the deepep_v2 wire."""
+    for name in routed_experts.UNMASKED_PADDED_EXPERTS:
+        module, cls_name = name.rsplit(".", 1)
+        kernel_cls = getattr(importlib.import_module(module), cls_name)
+        assert kernel_cls.activation_format().is_superset(
+            FusedMoEActivationFormat.PaddedStandard
+        ), name
 
 
 def test_prepare_reads_only_the_rows_it_is_bound_to():

@@ -33,6 +33,7 @@ validation_paths:
   - "tests/unit/ffn_faas/**"
   - "tests/gpu/test_ffn_faas_gpu.py"
   - "tests/unit/recipe/test_gpu_colocation_launcher.py"
+  - "tests/unit/recipe/test_gpu_disaggregation_launcher.py"
   - "tests/unit/connectors/npu/async_cam_runtime/test_async_cam_layered.py"
   - "tests/unit/v1/worker/test_async_ffn_runtime.py"
   - "tests/unit/v1/worker/test_async_ffn_graph.py"
@@ -235,8 +236,8 @@ This matrix records the GPU deployments that `main` runs and which of them
 already have a standalone FFN service case. It is the baseline for
 [RFC #641](https://github.com/vllm-project/afd-plugin/issues/641). It covers
 every recipe under `recipe/gpu/**` (not the shared launcher in `common/`) and
-every GPU case in `tests/e2e/models/*/cases.py`: 35 recipes,
-58 single-deployment cases and 16 multi-pod cases. Each recipe and case
+every GPU case in `tests/e2e/models/*/cases.py`: 37 recipes,
+62 single-deployment cases and 16 multi-pod cases. Each recipe and case
 appears in exactly one row.
 A row is connector × model × layout, with one column per mode; graph means
 `FULL_DECODE_ONLY` CUDA graphs. NPU is out of scope.
@@ -274,6 +275,7 @@ table marks service cases.
 | Qwen3.6-35B-A3B | 2A2F, Attention TP2 | – | S | – | – | `afd-deepep-m2n-graph-tp2-2a2f`, `afd-deepep-m2n-faas-graph-tp2-2a2f` |
 | GLM-5.3-MXFP4xFP8, FFN `--moe-backend humming` | 4A4F | V | V | R | R | `afd-deepep-m2n-faas-{eager,graph}-4a4f`, `4a4f_{eager,graph,graph_mtp,dbo,mtp_dbo}_dp4tp1.sh` |
 | GLM-5.3 (block-128 FP8), FFN `--moe-backend deep_gemm` | 2 pods: 4A4F,4A4F | – | R | R | R | `multipod_4a4f_4a4f_fp8_{graph,dbo}.sh` |
+| DeepSeek-V4-Flash, FFN `--moe-backend marlin` | 2A2F | V | V | – | – | `afd-dsv4-flash-deepep-m2n-faas-{eager,graph}-2a2f`, `2a2f_{eager,graph}_dp2tp1.sh` |
 
 Qwen3.6 has no DBO rows because GDN DBO is unsupported. The GLM-5.3 rows are
 not GPU-validated on the FFN service yet; their MTP recipes run the draft on
@@ -312,6 +314,7 @@ Runs without AFD, kept as references. `vanilla_tp4.sh` adds DBO with
 | Qwen3-30B-A3B | DP4 | graph | `baseline-graph` |
 | Qwen3.6-35B-A3B | DP4 | graph | `baseline-graph` |
 | DeepSeek-V4-Flash | DP2 | eager, graph, eager + DBO, graph + DBO | `baseline-dsv4-flash-{eager,graph,eager-dbo,graph-dbo}` |
+| DeepSeek-V4-Flash | DP4 | eager | `baseline-dsv4-flash-eager-dp4` |
 | Qwen3-235B-A22B-FP8 | TP4 | graph | `vanilla_tp4.sh` |
 | GLM-5.3-MXFP4xFP8 | DP8 | eager, graph | `baseline-eager`, `native_dp8.sh` |
 
@@ -324,6 +327,12 @@ Runs without AFD, kept as references. `vanilla_tp4.sh` adds DBO with
 - **DeepSeek-V3/V3.2.** Registered, but it has no GPU recipe or E2E case, and
   DeepEP M2N refuses it at startup (it is not in
   `ATTENTION_ROUTING_MODEL_ARCHITECTURES`).
+- **DeepSeek-V4 over DeepEP M2N.** Attention routes it at TP1, and the FFN
+  runs V4-Flash's MXFP4 experts and their SwiGLU clamp on vLLM's Marlin
+  kernel (`--moe-backend marlin`). Its cases and recipes run the FFN on the
+  service, without DBO. `auto` picks Humming on Hopper, which no case runs.
+  The evidence for this path predates the FFN's `wires/` prepare/finalize, so
+  V4-Flash on the `standard` wire is carried over rather than re-validated.
 
 ## Initialization and empty KV cache
 
@@ -560,18 +569,21 @@ every MoE layer of every model gets a modular kernel (the rows are already
 routed) and a monolithic `--moe-backend` fails before the weights load. With
 `--moe-backend auto` the layer's activation format is `PaddedStandard`, so
 vLLM's oracle picks what it picks for native DeepEP V2; an explicit backend
-may also name a `Standard` kernel.
+may also name Marlin, a `Standard` kernel.
 
 After the load, `FFNRoutedExperts` (`model_executor/ffn/gpu/routed_experts.py`)
 runs each MoE layer as vLLM's `FusedMoEKernel` of its experts kernel and a wire
 prepare/finalize (`model_executor/ffn/gpu/wires/`), which hands the kernel
 what vLLM's DeepEP V2 receive would. Kernels vLLM pairs with DeepEP V2
-(`PaddedStandard`) use the `deepep_v2` wire; the allow-listed `Standard`
-kernels use the `standard` wire (a sentinel expert mapped to `-1`, as vLLM
-runs them under allgather EP); any other kernel fails at load. The FFN calls
-the kernel's private steps (`_prepare`, `_fused_experts`, `_finalize`) so the
-output lands in the connector's buffer, and `reserve` grows vLLM's workspaces
-for the connector's `max_received_rows` before graph capture. The
+(`PaddedStandard`) use the `deepep_v2` wire; Marlin, the one allow-listed
+`Standard` kernel, uses the `standard` wire (a sentinel expert mapped to
+`-1`, as vLLM runs it under allgather EP); vLLM's `TritonWNA16Experts`
+(unmasked `moe_sum`, vllm-project/vllm#54083) and any other kernel fail at
+load. The
+FFN calls the kernel's private steps (`_prepare`, `_fused_experts`,
+`_finalize`) so the output lands in the connector's buffer, and `reserve`
+grows vLLM's workspaces for the connector's `max_received_rows` before graph
+capture. The
 `ExpertsSpec` the FFN reports to `init_afd_connector()` carries the wire
 format: FP8 block-128 when every layer takes block-FP8 input, as vLLM's
 DeepEP V2 quantizes before dispatch, else BF16.
@@ -586,16 +598,20 @@ The kernels set the receive layout:
   scales and DeepGEMM's M alignment pinned to the agreed one). This replaces
   `DeepGemmExperts.apply`'s permute and gather until vLLM takes producer
   expert ends there (vLLM PR 71667).
-- Otherwise: the token-major receive and the kernel's steps, on the
-  layer's wire (above).
+- Otherwise: the token-major receive and the kernel's steps on the layer's
+  wire (above), which also applies a layer's SwiGLU clamp (DeepSeek-V4's
+  `swiglu_limit`). The `standard` wire sends inactive routes to a sentinel
+  expert that an `[E_local + 1]` expert map sends to `-1`; the `deepep_v2`
+  wire gives Humming kernels the `-1` ids with the model's expert count, the
+  size of their permute scratch.
 
 For each MoE layer and stage, in Attention's order, the runner receives the
 rows, runs `connector.run_experts(payload, experts.layer(i))` and sends the
 weighted rows back; at the end of the step it calls
 `connector.synchronize_lanes()`. vLLM's MoE layer forward (router,
-all-to-all) never runs here. The FFN runs only routed experts: DeepSeek-V2
-and Qwen3.5/3.6 run dense layers and shared experts on Attention, and Qwen3
-MoE rejects models that have them.
+all-to-all) never runs here. The FFN runs only routed experts: DeepSeek-V2,
+Qwen3.5/3.6 and DeepSeek-V4 run dense layers and shared experts on
+Attention, and Qwen3 MoE rejects models that have them.
 
 ## Role-aware model loading
 

@@ -17,13 +17,15 @@ Qwen3-30B-A3B provide `2a2f_{eager,graph,graph_dbo}_dp2tp1.sh` plus
 `2a2f_eager_dp1tp2.sh`; Qwen3-235B-A22B-FP8 provides `2a2f` eager, graph and
 DBO recipes plus `multipod_4a1f_4a1f_dbo.sh`. DeepSeek-V2-Lite also provides
 `2p1a1f_{eager,graph}_dbo.sh`, prefill/decode disaggregation with the FFN on
-the standalone FFN service. GLM-5.3 provides MXFP4 `4a4f` eager and graph
+the standalone FFN service. DeepSeek-V4-Flash provides
+`2a2f_{eager,graph}_dp2tp1.sh`. GLM-5.3 provides MXFP4 `4a4f` eager and graph
 recipes on one 8-GPU node and an FP8 two-pod graph recipe. Each model README
 lists its exact filenames and defaults.
 
 ```text
 .
 ├── deepseek_v2_lite/       # BF16 payload
+├── deepseek_v4_flash/      # BF16 payload, MXFP4 experts on Marlin
 ├── glm_5_3/                # MXFP4 experts on Humming or FP8 on DeepGEMM, FP8 payload
 ├── qwen3_30b_a3b/          # BF16 payload
 └── qwen3_235b_a22b_fp8/    # FP8 payload (fp8_block128_fp32)
@@ -32,8 +34,9 @@ lists its exact filenames and defaults.
 Each `prefill_decode_colocation` script sets the model, its tuning and mode
 flags, and runs the shared [colocation launcher](../common/README.md), which
 documents the layout, every setting, and how to run a recipe directly or in a
-pod. The `prefill_decode_disaggregation` scripts start their processes
-themselves; see the
+pod. The `prefill_decode_disaggregation` scripts run on the shared
+[disaggregation launcher](../common/README.md#prefilldecode-disaggregation);
+see the
 [DeepSeek-V2-Lite README](deepseek_v2_lite/README.md#prefilldecode-disaggregation).
 
 ## Prerequisites
@@ -147,7 +150,8 @@ the benchmark settings and running it against vanilla vLLM.
   as native DeepEP V2 does (see
   [Data path](../../../docs/gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md#data-path)).
   BF16 recipes use `auto` (Triton); block-FP8 recipes set `deep_gemm` in
-  `FFN_ARGS`. Never put it in `SERVE_ARGS`: vLLM rejects `deep_gemm` for
+  `FFN_ARGS`, and the DeepSeek-V4-Flash recipes set `marlin` there for its
+  MXFP4 experts. Never put it in `SERVE_ARGS`: vLLM rejects `deep_gemm` for
   Attention's unquantized experts.
 - The connector derives its dispatch buckets from the CUDA graph capture
   sizes and compiles one transport kernel set per bucket at startup. The

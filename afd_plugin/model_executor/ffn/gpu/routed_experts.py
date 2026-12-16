@@ -100,19 +100,23 @@ logger = logging.getLogger(__name__)
 # vLLM's experts kernels in the Standard format (not PaddedStandard) that the
 # FFN runs on received rows, as the ``standard`` wire (every id a valid
 # expert). vLLM's DeepEP V2 pairs only PaddedStandard kernels; any other
-# Standard kernel fails at load. Qualified names, so the FFN imports no
+# Standard kernel fails at load. A kernel joins the list only after it has run
+# on the ``standard`` wire on a device. Qualified names, so the FFN imports no
 # optional kernel package.
 _FUSED_MOE_EXPERTS: Final = "vllm.model_executor.layers.fused_moe.experts"
 STANDARD_EXPERTS: Final = frozenset(
-    f"{_FUSED_MOE_EXPERTS}.{name}"
-    for name in (
-        "marlin_moe.MarlinExperts",
-        "cutlass_moe.CutlassExpertsFp8",
-        "cutlass_moe.CutlassExpertsFp4",
-        "cutlass_moe.CutlassExpertsMxfp4",
-        "cutlass_moe.CutlassExpertsW4A8Fp8",
-        "flashinfer_cutlass_moe.FlashInferExperts",
-    )
+    f"{_FUSED_MOE_EXPERTS}.{name}" for name in ("marlin_moe.MarlinExperts",)
+)
+# vLLM's PaddedStandard experts kernels that the FFN rejects, by exact class
+# (their parents may be fine). TritonWNA16Experts (int4/int8 weight-only, which
+# `auto` can pick) drops the ``-1`` routes when it aligns the rows but then
+# sums every top-k slot with the unmasked ``moe_sum``: the dropped slots'
+# workspace rows are never written, so with routes held on other FFN ranks
+# stale values join the output, with no error. vLLM fixed TritonExperts in
+# vllm-project/vllm#58051 but left this subclass; the fix for it is
+# vllm-project/vllm#54083 (open). Remove the entry once the pinned vLLM has it.
+UNMASKED_PADDED_EXPERTS: Final = frozenset(
+    f"{_FUSED_MOE_EXPERTS}.{name}" for name in ("triton_moe.TritonWNA16Experts",)
 )
 
 
@@ -123,8 +127,8 @@ class _ReceivedRowsMoEConfig(FusedMoEConfig):
     ``PaddedStandard`` (vLLM's DeepEP V2 format) instead of ``Standard``, so
     vLLM's backend oracle only picks experts kernels that accept padded rows,
     as it does for native DeepEP V2. An explicit backend keeps ``Standard``,
-    so the oracle also accepts a ``Standard`` kernel (Marlin, CUTLASS), which
-    the FFN runs as the ``standard`` wire if it is on the allow-list.
+    so the oracle also accepts a ``Standard`` kernel, which the FFN runs as
+    the ``standard`` wire if it is on the allow-list (Marlin).
     """
 
     __slots__ = ()
@@ -382,7 +386,15 @@ def _wire_for(
 ) -> type[DeepEPV2WorkerPrepareAndFinalize]:
     """The wire the layer reads the rows as: vLLM's DeepEP V2 receive for
     kernels that take padded rows, the Standard contract for the allowed
-    ``Standard`` kernels; any other kernel fails closed."""
+    ``Standard`` kernels; a kernel that sums dropped routes and any other
+    kernel fail closed."""
+    if _qualified_name(kernel_cls) in UNMASKED_PADDED_EXPERTS:
+        raise RuntimeError(
+            f"{where}: {kernel_cls.__name__} adds the outputs of routes it "
+            "skipped (vLLM's unmasked moe_sum, vllm-project/vllm#54083), so "
+            "rows routed to other FFN ranks would add stale values: choose "
+            "another --moe-backend (marlin for weight-only int4/int8 experts)"
+        )
     activation_format = kernel_cls.activation_format()
     if activation_format.is_superset(DeepEPV2WorkerPrepareAndFinalize.FORMAT):
         return DeepEPV2WorkerPrepareAndFinalize
@@ -728,6 +740,7 @@ class FFNRoutedExperts:
 
 __all__ = [
     "STANDARD_EXPERTS",
+    "UNMASKED_PADDED_EXPERTS",
     "DecomposedRoutedExperts",
     "FFNRoutedExperts",
     "decomposed_routed_experts",

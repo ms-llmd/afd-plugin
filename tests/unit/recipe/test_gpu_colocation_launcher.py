@@ -2,20 +2,20 @@
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
 """The GPU colocation launcher starts the FFN the way each recipe can run.
 
-Dry runs (``AFD_DRY_RUN=1``) of the real recipes: the BF16 DeepEP M2N and the
-GLM-5.x recipes start the FFN on the standalone FFN service under ``torchrun``,
-the Qwen3-235B FP8 and P2P recipes keep ``vllm serve``, and Attention always
-runs ``vllm serve``.
+Dry runs (``AFD_DRY_RUN=1``) of the real recipes: the BF16, DeepSeek-V4-Flash
+and GLM-5.x DeepEP M2N recipes start the FFN on the standalone FFN service
+under ``torchrun``, the FP8 and P2P recipes keep ``vllm serve``, and Attention
+always runs ``vllm serve``.
 """
 
 from __future__ import annotations
 
-import os
 import shutil
-import subprocess
 from pathlib import Path
 
 import pytest
+
+from tests.unit.fakes.recipe import REQUEST_SHAPING, commands, run
 
 RECIPES = Path(__file__).resolve().parents[3] / "recipe" / "gpu"
 STAGE = "prefill_decode_colocation"
@@ -37,7 +37,11 @@ BF16_M2N_RECIPES = launcher_recipes(
     f"DeepEPM2NAFDConnector/qwen3_30b_a3b/{STAGE}/*.sh",
     f"DeepEPM2NAFDConnector/deepseek_v2_lite/{STAGE}/*.sh",
 )
+DSV4_FLASH_RECIPES = launcher_recipes(
+    f"DeepEPM2NAFDConnector/deepseek_v4_flash/{STAGE}/*.sh"
+)
 GLM_RECIPES = launcher_recipes(f"DeepEPM2NAFDConnector/glm_5_3/{STAGE}/*.sh")
+SERVICE_RECIPES = BF16_M2N_RECIPES + DSV4_FLASH_RECIPES + GLM_RECIPES
 WORKER_RECIPES = launcher_recipes(
     f"DeepEPM2NAFDConnector/qwen3_235b_a22b_fp8/{STAGE}/*.sh",
     f"P2pNcclAFDConnector/*/{STAGE}/*.sh",
@@ -48,48 +52,8 @@ SERVICE = "-m afd_plugin.ffn_faas serve /models/m --backend gpu-deepep-m2n "
 FFN_HEAD = "--master-addr=vllm-ffn-dp-service"
 SERVICE_ERROR = "FFN_LAUNCH=faas (the FFN service) needs"
 ATTENTION_STOP = "--shutdown-timeout 10 "
-REQUEST_SHAPING = (
-    "--max-num-seqs",
-    "--max-num-batched-tokens",
-    "--max-model-len",
-    "--max-cudagraph-capture-size",
-    "cudagraph_capture_sizes",
-)
 
 pytestmark = pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
-
-
-def run(recipe: Path, **env: str) -> subprocess.CompletedProcess[str]:
-    launch_env = {
-        key: value
-        for key, value in os.environ.items()
-        if key
-        not in {
-            "FFN_LAUNCH",
-            "LAYOUT",
-            "POD",
-            "FFN_TP",
-            "ATTN_TP",
-            "SERVE_HOST",
-            "FFN_STATUS_HOST",
-        }
-    }
-    launch_env.update(AFD_DRY_RUN="1", MODEL_PATH="/models/m", **env)
-    return subprocess.run(
-        ["bash", str(recipe)], env=launch_env, capture_output=True, text=True
-    )
-
-
-def commands(recipe: Path, **env: str) -> dict[str, str]:
-    """This pod's printed command lines, keyed by log name."""
-    result = run(recipe, **env)
-    assert result.returncode == 0, result.stderr
-    return {
-        log: command
-        for command, log in (
-            line.rsplit("> ", 1) for line in result.stdout.splitlines()
-        )
-    }
 
 
 def recipe_id(recipe: Path) -> str:
@@ -98,12 +62,13 @@ def recipe_id(recipe: Path) -> str:
 
 def test_recipe_sets_are_found() -> None:
     assert QWEN3_GRAPH in BF16_M2N_RECIPES and len(BF16_M2N_RECIPES) >= 8
-    assert P2P_QWEN3 in WORKER_RECIPES and len(WORKER_RECIPES) >= 7
+    assert P2P_QWEN3 in WORKER_RECIPES and len(WORKER_RECIPES) >= 14
+    assert len(DSV4_FLASH_RECIPES) == 2
     assert len(GLM_RECIPES) == 7
 
 
-@pytest.mark.parametrize("recipe", BF16_M2N_RECIPES, ids=recipe_id)
-def test_bf16_m2n_recipes_start_the_ffn_service(recipe: Path) -> None:
+@pytest.mark.parametrize("recipe", SERVICE_RECIPES, ids=recipe_id)
+def test_m2n_recipes_start_the_ffn_service(recipe: Path) -> None:
     pod = commands(recipe)
     ffn, attention = pod["ffn.log"], pod["attn.log"]
 
@@ -122,7 +87,7 @@ def test_bf16_m2n_recipes_start_the_ffn_service(recipe: Path) -> None:
         assert (flag in ffn) == (flag in attention)
 
 
-@pytest.mark.parametrize("recipe", BF16_M2N_RECIPES + GLM_RECIPES, ids=recipe_id)
+@pytest.mark.parametrize("recipe", SERVICE_RECIPES, ids=recipe_id)
 def test_ffn_service_gets_no_request_shaping(recipe: Path) -> None:
     """As in the E2E harness: Attention's control payloads drive every FFN step
     and graph capture, so the batch, length and capture budgets stay there."""
@@ -174,6 +139,14 @@ def test_glm_recipes_start_the_ffn_service(
     assert "--speculative-config" not in ffn
     for flag in ("--enforce-eager", "FULL_DECODE_ONLY", "--enable-dbo"):
         assert (flag in ffn) == (flag in attention)
+@pytest.mark.parametrize("recipe", DSV4_FLASH_RECIPES, ids=recipe_id)
+def test_deepseek_v4_flash_recipes_select_marlin_on_the_ffn_only(recipe: Path) -> None:
+    """The FFN runs V4-Flash's MXFP4 routed experts on vLLM's Marlin kernel.
+    Attention holds no routed experts and keeps vLLM's own choice."""
+    pod = commands(recipe)
+
+    assert "--moe-backend marlin " in pod["ffn.log"]
+    assert "--moe-backend" not in pod["attn.log"]
 
 
 def test_ffn_args_reach_the_service_as_given() -> None:

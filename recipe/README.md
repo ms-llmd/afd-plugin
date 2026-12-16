@@ -30,6 +30,7 @@ Recipes are organized by hardware backend, connector, and model:
 | GPU (SM90+ for `DeepEPM2NAFDConnector`) | `DeepEPM2NAFDConnector` | Qwen3-30B-A3B | Prefill / decode; decode-only benchmark | 2A2F graph, eager, graph+DBO and eager Attention-TP2 recipes; multi-pod layouts remain configurable through `LAYOUT` | [Graph, eager, DBO](gpu/DeepEPM2NAFDConnector/qwen3_30b_a3b/README.md) |
 | GPU (SM90+ for `DeepEPM2NAFDConnector`) | `DeepEPM2NAFDConnector` | Qwen3-235B-A22B-FP8 | Prefill / decode; decode-only benchmark | FP8-payload 2A2F eager, graph and DBO recipes, plus two-pod 4A1F DBO; H200-class FFN GPUs | [Graph, eager, DBO](gpu/DeepEPM2NAFDConnector/qwen3_235b_a22b_fp8/README.md) |
 | GPU (SM90+ for `DeepEPM2NAFDConnector`) | `DeepEPM2NAFDConnector` | GLM-5.3 | Prefill / decode | MXFP4xFP8 4A4F eager, graph, MTP and DBO recipes on one 8-GPU node, plus two-pod block-128 FP8 graph and DBO | [Graph, eager, MTP, DBO](gpu/DeepEPM2NAFDConnector/glm_5_3/README.md) |
+| GPU (SM90+) | `DeepEPM2NAFDConnector` | DeepSeek-V4-Flash | Prefill / decode | 2A2F eager and graph recipes with the FFN on the standalone FFN service and vLLM's Marlin experts; Attention TP1, no DBO | [Graph, eager](gpu/DeepEPM2NAFDConnector/deepseek_v4_flash/README.md) |
 | GPU | `P2pNcclAFDConnector` | Qwen3-30B-A3B | Prefill / decode; decode-only benchmark | 2A2F graph recipe with the DeepEP M2N recipe's settings, for connector comparison | [Graph](gpu/P2pNcclAFDConnector/qwen3_30b_a3b/README.md) |
 | GPU | `P2pNcclAFDConnector` | Qwen3-235B-A22B-FP8 | Prefill / decode; decode-only benchmark | 2A2F graph recipe with the DeepEP M2N recipe's settings, for connector comparison | [Graph](gpu/P2pNcclAFDConnector/qwen3_235b_a22b_fp8/README.md) |
 | GPU | `P2pNcclAFDConnector` | Qwen3.5-122B-A10B-FP8 | Decode | Three-pod graph recipe (`2A0F,2A0F,0A2F`); other layouts remain configurable through `LAYOUT` | [Graph](gpu/P2pNcclAFDConnector/qwen3_5_122b_a10b_fp8/README.md) |
@@ -53,4 +54,7 @@ recipe can be moved or linked as one unit.
 GPU `prefill_decode_colocation` recipes are short scripts on the shared
 [colocation launcher](gpu/common/README.md): a recipe sets its model,
 connector, default `LAYOUT` and `vllm serve` flags, and the launcher handles
-placement across GPUs and pods. Start a new one from an existing recipe.
+placement across GPUs and pods. Start a new one from an existing recipe. The
+GPU `prefill_decode_disaggregation` recipes run on the
+[disaggregation launcher](gpu/common/README.md#prefilldecode-disaggregation)
+the same way.
