@@ -41,7 +41,7 @@ DSV4_FLASH_RECIPES = launcher_recipes(
     f"DeepEPM2NAFDConnector/deepseek_v4_flash/{STAGE}/*.sh"
 )
 GLM_RECIPES = launcher_recipes(f"DeepEPM2NAFDConnector/glm_5_3/{STAGE}/*.sh")
-SERVICE_RECIPES = BF16_M2N_RECIPES + DSV4_FLASH_RECIPES + GLM_RECIPES
+SERVICE_RECIPES = BF16_M2N_RECIPES + DSV4_FLASH_RECIPES
 WORKER_RECIPES = launcher_recipes(
     f"DeepEPM2NAFDConnector/qwen3_235b_a22b_fp8/{STAGE}/*.sh",
     f"P2pNcclAFDConnector/*/{STAGE}/*.sh",
@@ -87,7 +87,7 @@ def test_m2n_recipes_start_the_ffn_service(recipe: Path) -> None:
         assert (flag in ffn) == (flag in attention)
 
 
-@pytest.mark.parametrize("recipe", SERVICE_RECIPES, ids=recipe_id)
+@pytest.mark.parametrize("recipe", SERVICE_RECIPES + GLM_RECIPES, ids=recipe_id)
 def test_ffn_service_gets_no_request_shaping(recipe: Path) -> None:
     """As in the E2E harness: Attention's control payloads drive every FFN step
     and graph capture, so the batch, length and capture budgets stay there."""
@@ -139,6 +139,8 @@ def test_glm_recipes_start_the_ffn_service(
     assert "--speculative-config" not in ffn
     for flag in ("--enforce-eager", "FULL_DECODE_ONLY", "--enable-dbo"):
         assert (flag in ffn) == (flag in attention)
+
+
 @pytest.mark.parametrize("recipe", DSV4_FLASH_RECIPES, ids=recipe_id)
 def test_deepseek_v4_flash_recipes_select_marlin_on_the_ffn_only(recipe: Path) -> None:
     """The FFN runs V4-Flash's MXFP4 routed experts on vLLM's Marlin kernel.
