@@ -279,7 +279,8 @@ table marks service cases.
 
 Qwen3.6 has no DBO rows because GDN DBO is unsupported. The GLM-5.3 rows are
 not GPU-validated on the FFN service yet; their MTP recipes run the draft on
-Attention only.
+Attention only. GLM-5.x runs its FFN on the service only: with
+`FFN_LAUNCH=worker` the FFN model fails at construction.
 
 ### P2P
 

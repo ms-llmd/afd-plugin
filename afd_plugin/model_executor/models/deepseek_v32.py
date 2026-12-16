@@ -8,61 +8,70 @@ V2/V3 orchestration with a DSA backbone (MLA + lightning indexer), fused
 embedding/RMSNorm, and an MLP output that stays un-reduced until the next
 layer's fused all-reduce + RMSNorm. Each AFD role gets its own model:
 
-- Attention (``AFDGlmMoeDsaForCausalLM``) keeps the native forward and loader
-  and copies only the decoder layer and model constructors. It builds the DSA
-  attention, the dense MLPs of the first ``first_k_dense_replace`` layers and,
-  per MoE layer, the routed-experts connector shell (gate, native router,
-  shared experts, dispatch/combine).
-- FFN (``AFDGlmMoeDsaRoutedExperts``) builds only each MoE layer's routed
-  experts (native ``DeepseekV2MoE`` without shared experts) and loads them
-  with the native DSA loader; the connector runs them on the dispatched rows.
-  Both FFN hosts, the ``vllm serve`` FFN worker and the standalone FFN
-  service, select it through the routed-experts architecture map.
+- Attention (``AFDGlmMoeDsaForCausalLM``) runs vLLM's DSA model unchanged
+  except for the routed experts: each MoE layer's native ``DeepseekV2MoE``
+  builds them through vLLM DeepSeek-V2's ``FusedMoEFactory`` name, which
+  ``build_expert`` serves with remote experts while the model is constructed.
+  The gate, the shared experts, attention, the indexer and the dense MLPs
+  stay vLLM's own, where DeepEP M2N routes.
+- FFN (``AFDGlmMoeDsaRoutedExperts``) is the experts-only shell
+  (``AFDFFNExpertsModel``): per MoE layer, the native ``DeepseekV2MoE``
+  without shared experts. It runs on the standalone FFN service only.
 
 The models are limited to the DeepEP M2N connector with Attention TP = 1.
-MTP runs natively on the Attention ranks (its draft experts are local there);
-DBO (eager, decode steps only) gives each micro-batch its own DSA top-k
-state (``gpu_deepseek_v32_dbo``) and runs together with MTP through vLLM's
-native DBO with speculative decoding (#61464, in vLLM 0.34). Other
-deployments fail at construction.
+MTP runs natively on the Attention ranks (its draft is built after the swap,
+so its experts are local there); DBO (eager or graph, decode steps only)
+gives each micro-batch its own DSA top-k state (``gpu_deepseek_v32_dbo``)
+and runs together with MTP through vLLM's native DBO with speculative
+decoding (#61464, in vLLM 0.34). Other deployments fail at construction.
 """
 
+import threading
 from collections.abc import Iterable
 from copy import copy
 from functools import partial
-from typing import TYPE_CHECKING
+from typing import Any
 
 import torch
 from torch import nn
 from vllm.config import VllmConfig
-from vllm.model_executor.models.utils import AutoWeightsLoader, maybe_prefix
+from vllm.model_executor.layers import fused_moe
+from vllm.model_executor.models import deepseek_v2 as native_v2
 from vllm.models.deepseek_v32.nvidia import model as native
-from vllm.platforms import current_platform
 
 from afd_plugin.compat.patches.gpu_deepseek_v32_dbo import (
     install_per_ubatch_topk_indices,
 )
 from afd_plugin.config import DEEPEP_M2N_CONNECTORS, AFDConfig, parse_afd_config
-from afd_plugin.model_executor.models._weight_utils import (
-    filter_role_weights,
-    layer_weight_path,
+from afd_plugin.ffn_faas.platforms.launch import EXTERNAL_LAUNCHER
+from afd_plugin.model_executor.ffn.experts_shell import (
+    AFDFFNExpertsModel,
+    FFNExpertsSpec,
+    is_routed_block_weight,
 )
+from afd_plugin.model_executor.ffn.remote import BUILD_EXPERT_FIXED_ARGS, build_expert
+from afd_plugin.model_executor.models._weight_utils import filter_role_weights
 from afd_plugin.model_executor.models.deepseek_v2 import (
-    AFDDeepseekV2RemoteExpertsMoE,
     _checkpoint_weight_roles,
     _is_moe_layer,
 )
 
-if TYPE_CHECKING:
-    from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
-
 _ATTENTION_ROLE = "attention"
 _FFN_ROLE = "ffn"
 MTP_METHOD = "mtp"
+# Serializes the FusedMoEFactory swap; reentrant, so a nested swap raises.
+_FACTORY_SWAP_LOCK = threading.RLock()
+# Native DeepseekV2MoE factory arguments that build_expert() reserves: it
+# builds parameter-free remote experts and takes the shared experts unfused.
+_RESERVED_FACTORY_ARGS = (
+    *BUILD_EXPERT_FIXED_ARGS,
+    "n_shared_experts",
+    "fuse_shared_experts",
+)
 
 
 def _checkpoint_roles(config, name: str) -> frozenset[str]:
-    """AFD owner of one checkpoint tensor; both roles filter with this policy.
+    """AFD owner of one checkpoint tensor on the Attention role.
 
     Attention routes and runs the shared experts, so the router is loaded on
     both roles and the routed experts on the FFN only.
@@ -153,9 +162,11 @@ def require_supported_ffn_deployment(
 ) -> None:
     """Fail closed outside the GLM-5.x CUDA contract of the FFN-only model.
 
-    The MTP draft runs natively on the Attention ranks with its own experts,
-    so the FFN serves the target model's routed experts only and takes no
-    speculative config.
+    The FFN runs on the standalone FFN service, the one FFN host that runs
+    vLLM under ``external_launcher``; the ``vllm serve`` FFN Worker is not
+    supported. The MTP draft runs natively on the Attention ranks with its own
+    experts, so the FFN serves the target model's routed experts only and
+    takes no speculative config.
     """
     if afd_config.role != _FFN_ROLE:
         raise RuntimeError(
@@ -163,6 +174,12 @@ def require_supported_ffn_deployment(
             "Attention role loads AFDGlmMoeDsaForCausalLM"
         )
     _require_m2n_contract(vllm_config, afd_config)
+    if vllm_config.parallel_config.distributed_executor_backend != EXTERNAL_LAUNCHER:
+        raise RuntimeError(
+            "AFD GLM-5.x runs the FFN on the standalone FFN service "
+            "(python -m afd_plugin.ffn_faas serve, FFN_LAUNCH=faas); the "
+            "vllm serve FFN Worker is not supported"
+        )
     if vllm_config.speculative_config is not None:
         raise RuntimeError(
             "AFD GLM-5.x takes the MTP speculative config on the Attention role "
@@ -170,194 +187,63 @@ def require_supported_ffn_deployment(
         )
 
 
-class AFDDeepseekV32DecoderLayer(native.DeepseekV32DecoderLayer):
-    """DSA decoder layer whose MoE routed experts run behind the connector."""
-
-    # Patch reason: the native layer constructs the full MoE, routed experts
-    # included.
-    # Patch functionality: construct the routed-experts connector shell in
-    # place of the native MoE; the native forward is kept.
-    # Signature: matches upstream; no added parameters.
-    # Upstream: vLLM v0.34.0, vllm/models/deepseek_v32/nvidia/model.py
-    # Commit: 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
-    def __init__(
-        self,
-        vllm_config: VllmConfig,
-        prefix: str,
-        config=None,
-        topk_indices_buffer: torch.Tensor | None = None,
-        index_group_builder: native.SparseMLAIndexGroupBuilder | None = None,
-    ) -> None:
-        # ### PATCH START: Attention-only; reject other roles before allocation.
-        afd_role = parse_afd_config(vllm_config, validate=False).role
-        if afd_role != _ATTENTION_ROLE:
-            raise RuntimeError(
-                f"AFD GLM-5.x decoder layers are built on the Attention role "
-                f"only, got {afd_role!r}"
-            )
-        torch.nn.Module.__init__(self)
-        # ### PATCH END
-
-        if config is None:
-            config = vllm_config.model_config.hf_config
-        quant_config = vllm_config.quant_config
-        parallel_config = vllm_config.parallel_config
-
-        self.hidden_size = config.hidden_size
-        layer_idx = int(prefix.split(sep=".")[-1])
-        self.layer_idx = layer_idx
-        self.use_mha = False
-        self.use_sequence_parallel = (
-            parallel_config.use_sequence_parallel_moe
-            and parallel_config.pipeline_parallel_size == 1
-        )
-
-        self.self_attn = native.DeepseekV32Attention(
-            vllm_config=vllm_config,
-            config=config,
-            prefix=f"{prefix}.self_attn",
-            topk_indices_buffer=topk_indices_buffer,
-            index_group_builder=index_group_builder,
-        )
-        # ### PATCH START: routed-experts connector shell for MoE layers.
-        self.is_moe_layer = _is_moe_layer(config, layer_idx)
-        if self.is_moe_layer:
-            # Gate, native router and shared experts in vLLM's MoE runner;
-            # the routed experts run on the FFN role behind the connector.
-            self.mlp = AFDDeepseekV2RemoteExpertsMoE(
-                config=config,
-                vllm_config=vllm_config,
-                prefix=f"{prefix}.mlp",
-                compute_gate_on_attention=True,
-                sends_routes=True,
-            )
-        # ### PATCH END
-        else:
-            self.mlp = native.DeepseekV2MLP(
-                hidden_size=config.hidden_size,
-                intermediate_size=config.intermediate_size,
-                hidden_act=config.hidden_act,
-                quant_config=quant_config,
-                prefix=f"{prefix}.mlp",
-                reduce_results=False,
-                is_sequence_parallel=self.use_sequence_parallel,
-            )
-
-        self.input_layernorm = native.RMSNorm(
-            config.hidden_size, eps=config.rms_norm_eps
-        )
-        self.post_attention_layernorm = native.RMSNorm(
-            config.hidden_size, eps=config.rms_norm_eps
-        )
-        self.routed_scaling_factor = getattr(config, "routed_scaling_factor", 1.0)
-
-
-class AFDDeepseekV32Model(native.DeepseekV32Model):
-    """Attention-role DSA model whose MoE layers are routed-experts shells."""
-
-    fall_back_to_pt_during_load = False
-
-    # Patch reason: the native model always constructs native decoder layers.
-    # Patch functionality: construct the AFD decoder layers.
-    # Signature: matches upstream; no added parameters.
-    # Upstream: vLLM v0.34.0, vllm/models/deepseek_v32/nvidia/model.py
-    # Commit: 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
-    def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
-        torch.nn.Module.__init__(self)
-
-        config = vllm_config.model_config.hf_config
-        quant_config = vllm_config.quant_config
-        self.config = config
-
-        self.device = current_platform.device_type
-
-        self.vocab_size = config.vocab_size
-        parallel_config = vllm_config.parallel_config
-        self.use_sequence_parallel = (
-            parallel_config.use_sequence_parallel_moe
-            and parallel_config.pipeline_parallel_size == 1
-        )
-        self.is_v32 = True
-        # On the model, not a local: the MTP proposer shares it with the draft.
-        self.topk_indices_buffer = torch.empty(
-            vllm_config.scheduler_config.max_num_batched_tokens,
-            config.index_topk,
-            dtype=torch.int32,
-            device=self.device,
-        )
-        index_group_builder = native.SparseMLAIndexGroupBuilder(
-            self.topk_indices_buffer,
-            native.get_sparse_mla_index_group_max_rows(vllm_config),
-        )
-
-        if native.get_pp_group().is_first_rank:
-            self.embed_tokens = native.make_input_embedding(
-                config.vocab_size,
-                config.hidden_size,
-                quant_config=quant_config,
-                prefix=f"{prefix}.embed_tokens",
-                tie_word_embeddings=getattr(config, "tie_word_embeddings", False),
-            )
-        else:
-            self.embed_tokens = native.PPMissingLayer()
-        # The fused embed+norm gather needs the full table on-rank.
-        self.replicated_embed = native.has_full_vocab_on_rank(self.embed_tokens)
-
-        # ### PATCH START: use the AFD decoder layer.
-        self.start_layer, self.end_layer, self.layers = native.make_layers(
-            config.num_hidden_layers,
-            lambda prefix: AFDDeepseekV32DecoderLayer(
-                vllm_config=vllm_config,
-                prefix=prefix,
-                topk_indices_buffer=self.topk_indices_buffer,
-                index_group_builder=index_group_builder,
-            ),
-            prefix=f"{prefix}.layers",
-        )
-        # ### PATCH END
-
-        if native.get_pp_group().is_last_rank:
-            self.norm = native.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        else:
-            self.norm = native.PPMissingLayer()
-        self.pp_buffers = native.pp_topk_buffers(
-            config, self.topk_indices_buffer, range(config.num_hidden_layers)
-        )
-        self.make_empty_intermediate_tensors = (
-            native.make_empty_intermediate_tensors_factory(
-                ["hidden_states"], config.hidden_size, self.pp_buffers
-            )
-        )
-
-        self.aux_hidden_state_layers = tuple[int, ...]()
-        self.num_redundant_experts = parallel_config.eplb_config.num_redundant_experts
-
-    def get_experts_layer_indices(self) -> tuple[int, ...]:
-        """Decoder layers whose routed experts run behind the connector."""
-        return _moe_layer_indices(self.config)
-
-
 class AFDGlmMoeDsaForCausalLM(native.DeepseekV32ForCausalLM):
     """GLM-5.x (``glm_moe_dsa``) causal LM on the AFD Attention role on CUDA."""
 
-    model_cls = AFDDeepseekV32Model
-
+    # Patch reason: vLLM's DeepseekV2MoE builds its routed experts locally,
+    # through DeepSeek-V2's FusedMoEFactory name.
+    # Patch functionality: while vLLM's constructor runs, that name builds
+    # remote experts with build_expert() for this thread only, with the
+    # block's gate and shared experts. The DSA layer passes
+    # apply_routed_scale_to_output=False, as natively: its router scales the
+    # top-k weights.
+    # Signature: matches upstream; no added parameters.
+    # Upstream: vLLM v0.34.0, vllm/models/deepseek_v32/nvidia/model.py
+    # Commit: 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
-        self.afd_config = parse_afd_config(vllm_config, validate=False)
-        require_supported_deployment(vllm_config, self.afd_config)
-        super().__init__(vllm_config=vllm_config, prefix=prefix)
+        afd_config = parse_afd_config(vllm_config, validate=False)
+        require_supported_deployment(vllm_config, afd_config)
+        # This constructor owns the swap from reading vLLM's factory until
+        # restoring it; other constructors wait.
+        with _FACTORY_SWAP_LOCK:
+            native_factory = native_v2.FusedMoEFactory
+            if native_factory is not fused_moe.FusedMoEFactory:
+                raise RuntimeError("deepseek_v2.FusedMoEFactory is already replaced")
+            owner = threading.get_ident()
+
+            def remote_experts(**kwargs: Any) -> nn.Module:
+                # Models built on other threads keep vLLM's experts.
+                if threading.get_ident() != owner:
+                    return native_factory(**kwargs)
+                # Fused shared experts would live in the routed experts, which
+                # run on the FFN; the remote runner needs them as a module.
+                if kwargs.get("fuse_shared_experts"):
+                    raise RuntimeError(
+                        "AFD GLM-5.x does not support fused shared experts"
+                    )
+                for name in _RESERVED_FACTORY_ARGS:
+                    kwargs.pop(name, None)
+                return build_expert(vllm_config, **kwargs)
+
+            native_v2.FusedMoEFactory = remote_experts
+            try:
+                super().__init__(vllm_config=vllm_config, prefix=prefix)
+            finally:
+                native_v2.FusedMoEFactory = native_factory
+        self.afd_config = afd_config
         # The native model shares one indexer top-k buffer across DBO
         # micro-batches; give each micro-batch its own DSA top-k state.
         parallel_config = vllm_config.parallel_config
         if parallel_config.use_ubatching:
             install_per_ubatch_topk_indices(self.model, parallel_config.num_ubatches)
 
+    # The language model is vLLM's own, without AFD hooks; the Attention runner
+    # reads only this layer list.
     def get_experts_layer_indices(self) -> tuple[int, ...]:
-        return self.model.get_experts_layer_indices()
+        return _moe_layer_indices(self.config)
 
+    # The remote experts hold no parameters; the FFN role loads their tensors.
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        # The routed-experts connector runs the shared experts and the dense
-        # MLPs on Attention; the routed experts stay on the FFN.
         return super().load_weights(
             filter_role_weights(
                 weights,
@@ -367,123 +253,48 @@ class AFDGlmMoeDsaForCausalLM(native.DeepseekV32ForCausalLM):
         )
 
 
-def is_ffn_routed_experts_weight(config, name: str) -> bool:
-    """Whether the FFN-only model loads this checkpoint tensor.
-
-    True for the MoE-block tensors the FFN owns under the shared role policy:
-    the routed experts and the router of a decoder MoE layer. The MTP layer
-    (index ``num_hidden_layers``) is excluded, as the native loader skips it;
-    so are shared experts, attention, dense MLPs, norms, the embedding and the
-    LM head, none of which the FFN-only model builds.
-    """
-    layer_path = layer_weight_path(name)
-    if layer_path is None:
-        return False
-    layer_idx, stage, _ = layer_path
-    return (
-        layer_idx < config.num_hidden_layers
-        and stage == "mlp"
-        and _FFN_ROLE in _checkpoint_roles(config, name)
+def _build_routed_experts(
+    vllm_config: VllmConfig, _layer_idx: int, prefix: str
+) -> nn.Module:
+    """vLLM's ``DeepseekV2MoE`` without the shared experts, which Attention
+    runs. The FFN runs the routes Attention sends; its runner binds the
+    block's modular experts kernel and never runs the block's forward."""
+    moe_config = copy(vllm_config.model_config.hf_text_config)
+    # HF validates this public field as int, but native MoE omits shared
+    # construction only for None; apply it to a private copy of the config.
+    object.__setattr__(moe_config, "n_shared_experts", None)
+    return native_v2.DeepseekV2MoE(
+        config=moe_config,
+        parallel_config=vllm_config.parallel_config,
+        quant_config=vllm_config.quant_config,
+        reduce_results=False,
+        prefix=prefix,
+        # As the native DSA layer: Attention's router scales the top-k weights.
+        apply_routed_scale_to_output=False,
     )
 
 
-class _GlmRoutedExpertsLayer(nn.Module):
-    """One MoE decoder layer reduced to its routed experts at ``<prefix>.mlp``."""
+class AFDGlmMoeDsaRoutedExperts(AFDFFNExpertsModel):
+    """FFN-only GLM-5.x model for the DeepEP M2N connector on CUDA.
 
-    def __init__(self, vllm_config: VllmConfig, prefix: str) -> None:
-        super().__init__()
-        config = vllm_config.model_config.hf_config
-        # Attention runs the shared experts. HF validates this public field as
-        # int, but native MoE omits shared construction only for None; apply
-        # it to a private copy of the config.
-        moe_config = copy(config)
-        object.__setattr__(moe_config, "n_shared_experts", None)
-        self.mlp = native.DeepseekV2MoE(
-            config=moe_config,
-            parallel_config=vllm_config.parallel_config,
-            quant_config=vllm_config.quant_config,
-            reduce_results=False,
-            prefix=f"{prefix}.mlp",
-            # Attention's MoE runner applies routed_scaling_factor to the
-            # combined routed output; the FFN never applies it.
-            apply_routed_scale_to_output=False,
-        )
-
-
-class _GlmRoutedExpertsModel(native.DeepseekV32Model):
-    """The ``model`` submodule: ``layers`` with the routed experts only.
-
-    Subclasses the native DSA model to reuse its ``load_weights`` unchanged,
-    which reads only ``config``, ``num_redundant_experts``, the parameters and
-    the ``PPMissingLayer`` placeholders. Nothing else of the native model is
-    constructed, and its forward never runs.
+    Builds each MoE layer's routed experts and router at
+    ``model.layers.<i>.mlp``; no attention, indexer, dense MLP, shared
+    experts, norm, embedding or LM head. The MTP layer (index
+    ``num_hidden_layers``) is not a decoder layer, so its tensors are skipped.
     """
 
-    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
-        nn.Module.__init__(self)
-        config = vllm_config.model_config.hf_config
-        self.config = config
-        self.num_redundant_experts = (
-            vllm_config.parallel_config.eplb_config.num_redundant_experts
-        )
-        self.layers = nn.ModuleList(
-            _GlmRoutedExpertsLayer(vllm_config, f"{prefix}.layers.{layer_idx}")
-            if _is_moe_layer(config, layer_idx)
-            else native.PPMissingLayer()
-            for layer_idx in range(config.num_hidden_layers)
-        )
-
-
-class AFDGlmMoeDsaRoutedExperts(nn.Module):
-    """FFN-only GLM-5.x model for routed-experts connectors on CUDA.
-
-    Builds only the native ``DeepseekV2MoE`` of each MoE layer at
-    ``model.layers.<i>.mlp``, without shared experts. The MoE forward never
-    runs here; the routed-experts runner binds each layer's vLLM modular
-    experts kernel (``FFNRoutedExperts``) and runs it on the received rows.
-    No attention, indexer, dense MLP, norm, embedding or LM head is built.
-    """
-
-    fall_back_to_pt_during_load = False
-
-    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
-        afd_config = parse_afd_config(vllm_config, validate=False)
-        require_supported_ffn_deployment(vllm_config, afd_config)
-        super().__init__()
-        self.afd_config = afd_config
-        self.config = vllm_config.model_config.hf_config
-        self.model = _GlmRoutedExpertsModel(
-            vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
-        )
-
-    def is_unused_checkpoint_weight(self, name: str) -> bool:
-        """Whether vLLM can skip a shard containing only this checkpoint name."""
-        return not is_ffn_routed_experts_weight(self.config, name)
-
-    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        """Keep the routed experts and routers, then load with the native loader."""
-        weights = (
-            (name, tensor)
-            for name, tensor in weights
-            if not self.is_unused_checkpoint_weight(name)
-        )
-        return AutoWeightsLoader(self).load_weights(weights)
-
-    def get_experts_layer_indices(self) -> tuple[int, ...]:
-        """Decoder layers whose routed experts run behind the connector."""
-        return _moe_layer_indices(self.config)
-
-    def get_routed_experts(self, layer_idx: int) -> "RoutedExperts":
-        """The vLLM module holding one MoE layer's local experts."""
-        return self.model.layers[layer_idx].mlp.experts.routed_experts
+    experts_spec = FFNExpertsSpec[Any](
+        ffn_submodule="mlp",
+        is_moe_layer=_is_moe_layer,
+        build_sparse_block=_build_routed_experts,
+        is_routed_expert_weight=is_routed_block_weight,
+        validate=require_supported_ffn_deployment,
+    )
 
 
 __all__ = [
-    "AFDDeepseekV32DecoderLayer",
-    "AFDDeepseekV32Model",
     "AFDGlmMoeDsaForCausalLM",
     "AFDGlmMoeDsaRoutedExperts",
-    "is_ffn_routed_experts_weight",
     "require_supported_deployment",
     "require_supported_ffn_deployment",
 ]

@@ -44,9 +44,10 @@ The native vLLM control on the same node is
   (`--enable-ep-weight-filter`).
 - The FFN runs on the
   [standalone FFN service](../../../../docs/gpu/STANDALONE_FFN_SERVICE.md)
-  (`FFN_LAUNCH=faas`, the launcher default for this connector);
-  `FFN_LAUNCH=worker` starts it on `vllm serve` instead. The service drops
-  Attention's request shaping and `--api-server-count` from `SERVE_ARGS`.
+  (`FFN_LAUNCH=faas`, the launcher default for this connector) only: the
+  GLM-5.x FFN model rejects `FFN_LAUNCH=worker` (`vllm serve`). The service
+  drops Attention's request shaping and `--api-server-count` from
+  `SERVE_ARGS`.
 - FFN ranks load the FFN-only `AFDGlmMoeDsaRoutedExperts`: the routed experts
   and routers of the 75 MoE layers, with no embedding, LM head, norms or
   attention.

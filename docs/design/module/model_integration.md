@@ -290,21 +290,25 @@ vLLM serves `GlmMoeDsaForCausalLM` on CUDA with its NVIDIA DSA model
 MLA plus the lightning indexer, fused embedding/RMSNorm, and an MLP output
 left un-reduced until the next layer's fused all-reduce + RMSNorm.
 [`deepseek_v32.py`](../../../afd_plugin/model_executor/models/deepseek_v32.py)
-gives each role its own model. On Attention, `AFDGlmMoeDsaForCausalLM` keeps
-that native forward and loader and copies only the decoder layer and model
-constructors: it builds the DSA attention and the indexer top-k buffer, the
-dense MLPs of the first `first_k_dense_replace` layers, and, per MoE layer,
-the remote-experts shell `AFDDeepseekV2RemoteExpertsMoE` with `sends_routes`
-(gate, native router and shared experts in vLLM's MoE runner, which
-dispatches the routes and combines). A one-pass checkpoint filter keeps
-`self_attn` (indexer included), dense MLP, shared-expert, gate and common
-paths. On the FFN, the routed-experts architecture map selects the FFN-only
-`AFDGlmMoeDsaRoutedExperts` for both FFN hosts (the `vllm serve` FFN worker
-and the standalone FFN service): it builds only each MoE layer's native
-`DeepseekV2MoE` (no shared experts, external routing, no routed scale), loads
-it with the native DSA model loader inherited unchanged, and skips every
-checkpoint tensor except the routed experts and routers of decoder MoE
-layers. No embedding, norm, LM head or attention is allocated on the FFN.
+gives each role its own model. On Attention, `AFDGlmMoeDsaForCausalLM`
+subclasses vLLM's DSA causal LM and copies no constructor. vLLM's
+`DeepseekV2MoE` builds its routed experts through DeepSeek-V2's
+`FusedMoEFactory` name; while vLLM's constructor runs, that name builds
+remote experts with `build_expert()`, given the block's gate and shared
+experts (vLLM's MoE runner routes, dispatches and combines). The swap is held
+under a lock, applies to the constructing thread only, refuses to run if the
+name is already replaced, refuses fused shared experts, and is restored
+afterwards; the MTP draft, built later, keeps local experts. A one-pass
+checkpoint filter keeps `self_attn` (indexer included), dense MLP,
+shared-expert, gate and common paths. On the FFN, the routed-experts
+architecture map selects `AFDGlmMoeDsaRoutedExperts`, the experts-only shell
+(`AFDFFNExpertsModel`): per MoE layer it builds the native `DeepseekV2MoE`
+without shared experts (no routed scale), loads it through vLLM's own expert
+loader, and skips every checkpoint tensor except the routed experts and
+routers of decoder MoE layers. No embedding, norm, LM head or attention is
+allocated on the FFN. The FFN runs on the standalone FFN service only: the
+model rejects any executor other than the service's `external_launcher`, so
+the `vllm serve` FFN Worker (`FFN_LAUNCH=worker`) fails at construction.
 
 The wrapper requires `DeepEPM2NAFDConnector` with
 `compute_gate_on_attention=true` and rejects Attention TP > 1 (the native
