@@ -122,7 +122,7 @@ def test_gin_environment_follows_the_plan(monkeypatch):
 _CLUSTER = bytes.fromhex("cd490bd7b71d464ca344f8dd11e69dde")
 
 
-def _fake_fabric(monkeypatch, *, versioned_state, legacy_state, has_versioned=True):
+def _fake_fabric(monkeypatch, *, versioned_state, legacy_state):
     """Patch vLLM's pynvml so each fabric query reports its state and clique 3143."""
     from vllm.third_party import pynvml
 
@@ -138,14 +138,9 @@ def _fake_fabric(monkeypatch, *, versioned_state, legacy_state, has_versioned=Tr
     monkeypatch.setattr(
         pynvml, "nvmlDeviceGetGpuFabricInfo", lambda h, ref: fill(ref, legacy_state)
     )
-    if has_versioned:
-        monkeypatch.setattr(
-            pynvml,
-            "nvmlDeviceGetGpuFabricInfoV",
-            lambda h, ref: fill(ref, versioned_state),
-        )
-    else:
-        monkeypatch.delattr(pynvml, "nvmlDeviceGetGpuFabricInfoV", raising=False)
+    monkeypatch.setattr(
+        pynvml, "nvmlDeviceGetGpuFabricInfoV", lambda h, ref: fill(ref, versioned_state)
+    )
 
 
 def _completed() -> int:
@@ -165,18 +160,19 @@ def test_nvl72_domain_uses_the_versioned_fabric_query(monkeypatch):
     assert nvlink_domain_id("0008:01:00.0") == f"nvl:{_CLUSTER.hex()}:3143"
 
 
-def test_nvl72_domain_falls_back_to_the_legacy_query(monkeypatch):
-    """Without the versioned query, the legacy one still names the clique."""
+def test_driver_without_the_versioned_query_is_one_domain_per_host(monkeypatch):
+    """A driver without the versioned query fails it in NVML, which falls back
+    to one domain per host."""
     from vllm.third_party import pynvml
 
-    _fake_fabric(
-        monkeypatch, versioned_state=0, legacy_state=_completed(), has_versioned=False
-    )
+    _fake_fabric(monkeypatch, versioned_state=0, legacy_state=_completed())
 
-    # The id is the whole UUID field, which is wider in the legacy struct.
-    width = pynvml.c_nvmlGpuFabricInfo_t.clusterUuid.size
-    expected = _CLUSTER.ljust(width, b"\0").hex()
-    assert nvlink_domain_id("0008:01:00.0") == f"nvl:{expected}:3143"
+    def missing(handle, ref):
+        raise pynvml.NVMLError(pynvml.NVML_ERROR_FUNCTION_NOT_FOUND)
+
+    monkeypatch.setattr(pynvml, "nvmlDeviceGetGpuFabricInfoV", missing)
+
+    assert nvlink_domain_id("0008:01:00.0") is None
 
 
 def test_incomplete_fabric_is_one_domain_per_host(monkeypatch):
