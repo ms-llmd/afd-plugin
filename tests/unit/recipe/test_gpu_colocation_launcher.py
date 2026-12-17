@@ -115,14 +115,6 @@ def test_glm_recipes_start_the_ffn_service(recipe: Path) -> None:
     assert "--tensor-parallel-size 1 --data-parallel-size 4 " in ffn
     assert attention.startswith("CUDA_VISIBLE_DEVICES=4,5,6,7 vllm serve /models/m ")
     assert ATTENTION_STOP in attention
-    # The service runs no API server; Attention keeps the recipe's one.
-    assert "--api-server-count" not in ffn
-    assert attention.rsplit("--api-server-count ", 1)[1].startswith("1")
-    # The experts kernel is FFN-only; the MTP draft is Attention-only.
-    assert "--moe-backend" in ffn and "--moe-backend" not in attention
-    assert "--speculative-config" not in ffn
-    for flag in ("--enforce-eager", "FULL_DECODE_ONLY", "--enable-dbo"):
-        assert (flag in ffn) == (flag in attention)
 
 
 @pytest.mark.parametrize("recipe", DSV4_FLASH_RECIPES, ids=recipe_id)

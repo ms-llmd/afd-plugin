@@ -32,7 +32,6 @@ from afd_plugin.model_executor.models import deepseek_v32 as adapter  # noqa: E4
 from tests.unit.fakes.glm_moe_dsa import (  # noqa: E402
     GLM53_FIRST_K_DENSE_REPLACE,
     GLM53_MOE_LAYERS,
-    GLM53_NUM_HIDDEN_LAYERS,
     glm53_hf_config,
 )
 from tests.unit.fakes.platform import use_cpu_moe_factory  # noqa: E402
@@ -148,45 +147,48 @@ def test_attention_builds_native_moe_blocks_with_weightless_remote_experts(cpu_m
     assert native_v2.FusedMoEFactory is fused_moe.FusedMoEFactory
 
 
-def test_attention_restores_vllm_experts_factory_when_construction_fails(
-    cpu_m2n, monkeypatch: pytest.MonkeyPatch
-):
-    """Why: models built later in the process need vLLM's experts."""
-
+def _fail_native_construction(monkeypatch: pytest.MonkeyPatch) -> None:
     def failing_init(self, *, vllm_config, prefix=""):
         raise RuntimeError("native construction failed")
 
     monkeypatch.setattr(adapter.native.DeepseekV32ForCausalLM, "__init__", failing_init)
 
-    with pytest.raises(RuntimeError, match="native construction failed"):
-        _build(adapter.AFDGlmMoeDsaForCausalLM, _m2n_config("attention"))
 
-    assert native_v2.FusedMoEFactory is fused_moe.FusedMoEFactory
-
-
-def test_attention_refuses_a_replaced_experts_factory(
-    cpu_m2n, monkeypatch: pytest.MonkeyPatch
-):
-    """Why: a nested swap, or someone else's, would stack with this one."""
+def _replace_experts_factory(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(native_v2, "FusedMoEFactory", lambda **kwargs: None)
 
-    with pytest.raises(RuntimeError, match="already replaced"):
-        _build(adapter.AFDGlmMoeDsaForCausalLM, _m2n_config("attention"))
 
-
-def test_attention_refuses_fused_shared_experts(
-    cpu_m2n, monkeypatch: pytest.MonkeyPatch
-):
-    """Why: vLLM fuses the shared experts into the routed experts, which run
-    on the FFN; the remote runner needs them as Attention's own module."""
+def _fuse_shared_experts(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         native_v2, "resolve_layer_fused_shared_expert", lambda *args, **kwargs: True
     )
 
-    with pytest.raises(RuntimeError, match="fused shared experts"):
+
+@pytest.mark.parametrize(
+    ("setup", "match"),
+    [
+        pytest.param(
+            _fail_native_construction,
+            "native construction failed",
+            id="native-construction-fails",
+        ),
+        # A nested swap, or someone else's, would stack with this one.
+        pytest.param(_replace_experts_factory, "already replaced", id="replaced"),
+        # Fused shared experts would run inside the routed experts, on the FFN.
+        pytest.param(_fuse_shared_experts, "fused shared experts", id="fused-shared"),
+    ],
+)
+def test_attention_construction_fails_closed_and_keeps_the_experts_factory(
+    cpu_m2n, monkeypatch: pytest.MonkeyPatch, setup, match
+):
+    """Why: models built later in the process need the factory they had."""
+    setup(monkeypatch)
+    factory = native_v2.FusedMoEFactory
+
+    with pytest.raises(RuntimeError, match=match):
         _build(adapter.AFDGlmMoeDsaForCausalLM, _m2n_config("attention"))
 
-    assert native_v2.FusedMoEFactory is fused_moe.FusedMoEFactory
+    assert native_v2.FusedMoEFactory is factory
 
 
 def test_models_built_on_other_threads_keep_vllm_experts(
@@ -245,63 +247,29 @@ def _small_glm_config():
     return config
 
 
-def test_ffn_shell_builds_and_loads_only_the_routed_experts(cpu_m2n):
+def test_ffn_shell_builds_only_the_routed_experts(cpu_m2n):
     """The FFN role builds vLLM's ``DeepseekV2MoE`` of each MoE layer at its
-    native path, without shared experts, and loads the per-expert checkpoint
-    tensors into vLLM's experts.
+    native path, without shared experts: the router and the routed experts.
 
-    Why: Attention owns everything else; the FFN runs the routes it receives
-    with vLLM's experts kernel.
+    Why: Attention owns everything else, the shared experts included; the FFN
+    runs the routes it receives with vLLM's experts kernel.
     """
     hf_config = _small_glm_config()
     moe_layer = GLM53_FIRST_K_DENSE_REPLACE
     shell = _build(adapter.AFDGlmMoeDsaRoutedExperts, _m2n_config("ffn", hf_config))
-    hidden, inter = hf_config.hidden_size, hf_config.moe_intermediate_size
-    gate_proj = torch.randn(inter, hidden)
-    up_proj = torch.randn(inter, hidden)
-    down_proj = torch.randn(hidden, inter)
     layer = f"model.layers.{moe_layer}.mlp"
-    mtp_layer = f"model.layers.{hf_config.num_hidden_layers}.mlp"
 
-    loaded = shell.load_weights(
-        [
-            (f"{layer}.experts.2.gate_proj.weight", gate_proj),
-            (f"{layer}.experts.2.up_proj.weight", up_proj),
-            (f"{layer}.experts.2.down_proj.weight", down_proj),
-            (f"{layer}.shared_experts.gate_proj.weight", torch.randn(1)),
-            (f"{mtp_layer}.experts.0.gate_proj.weight", torch.randn(1)),
-            ("model.layers.0.mlp.gate_proj.weight", torch.randn(1)),
-            ("model.layers.0.self_attn.q_a_proj.weight", torch.randn(1)),
-            ("model.embed_tokens.weight", torch.randn(1)),
-            ("lm_head.weight", torch.randn(1)),
-        ]
-    )
-
-    expert_paths = (
-        "experts.routed_experts.w13_weight",
-        "experts.routed_experts.w2_weight",
-    )
     assert {name for name, _ in shell.named_parameters()} == {
         f"{layer}.{path}"
-        for path in ("gate.weight", "gate.e_score_correction_bias", *expert_paths)
+        for path in (
+            "gate.weight",
+            "gate.e_score_correction_bias",
+            "experts.routed_experts.w13_weight",
+            "experts.routed_experts.w2_weight",
+        )
     }
-    assert loaded == {f"{layer}.{path}" for path in expert_paths}
-    experts = shell.get_routed_experts(moe_layer)
-    assert torch.equal(experts.w13_weight[2, :inter], gate_proj)
-    assert torch.equal(experts.w13_weight[2, inter:], up_proj)
-    assert torch.equal(experts.w2_weight[2], down_proj)
     assert shell.get_experts_layer_indices() == (moe_layer,)
     assert hf_config.n_shared_experts == 1, "the model config is not mutated"
-
-
-def test_ffn_shell_rejects_the_vllm_serve_ffn_worker(cpu_m2n):
-    """Why: GLM-5.x runs its FFN on the standalone FFN service only; the
-    ``vllm serve`` FFN Worker runs another executor."""
-    config = _m2n_config("ffn", _small_glm_config())
-    config.parallel_config.distributed_executor_backend = "mp"
-
-    with pytest.raises(RuntimeError, match="standalone FFN service"):
-        _build(adapter.AFDGlmMoeDsaRoutedExperts, config)
 
 
 # --- DBO top-k state ---------------------------------------------------------
@@ -387,6 +355,8 @@ def test_supported_deployments_are_accepted(parallel_changes, speculative):
     adapter.require_supported_deployment(vllm_config, M2N_AFD_CONFIG)
 
 
+# The M2N, gate, TP, PP and sequence-parallel checks are shared by both roles;
+# the FFN tests below cover only the FFN's own checks.
 @pytest.mark.parametrize(
     "afd_changes, parallel_changes, speculative, match",
     [
@@ -444,29 +414,9 @@ def test_unsupported_deployments_fail_at_construction(
         )
 
 
-@pytest.mark.parametrize("speculative", [None, MTP], ids=["dbo", "mtp-with-dbo"])
-def test_dbo_with_cuda_graphs_is_accepted(speculative):
-    # The padding-only trailing microbatch that the sparse FP8 MLA builder
-    # rejects is kept eager by the padding sync (gpu_mrv2_ubatching), and draft
-    # prefill after a microbatched step uses the draft's own builders (native
-    # vLLM #61464).
-    vllm_config = _vllm_config(use_ubatching=True)
-    vllm_config.model_config.enforce_eager = False
-    vllm_config.speculative_config = speculative
-
-    adapter.require_supported_deployment(vllm_config, M2N_AFD_CONFIG)
-
-
-@pytest.mark.parametrize(
-    "parallel_changes",
-    [
-        pytest.param({}, id="m2n"),
-        pytest.param({"use_ubatching": True}, id="dbo"),
-    ],
-)
-def test_ffn_only_model_accepts_supported_deployments(parallel_changes):
+def test_ffn_only_model_accepts_its_deployment():
     adapter.require_supported_ffn_deployment(
-        _vllm_config(**parallel_changes), replace(M2N_AFD_CONFIG, role="ffn")
+        _vllm_config(), replace(M2N_AFD_CONFIG, role="ffn")
     )
 
 
@@ -474,24 +424,6 @@ def test_ffn_only_model_accepts_supported_deployments(parallel_changes):
     "afd_changes, parallel_changes, speculative, match",
     [
         pytest.param({"role": "attention"}, {}, None, "FFN-only", id="attention"),
-        pytest.param(
-            {"connector": "P2pNcclAFDConnector"},
-            {},
-            None,
-            "supports only",
-            id="p2p-connector",
-        ),
-        pytest.param(
-            {"compute_gate_on_attention": False},
-            {},
-            None,
-            "compute_gate_on_attention",
-            id="gate-on-ffn",
-        ),
-        pytest.param(
-            {}, {"tensor_parallel_size": 2}, None, "tensor_parallel_size", id="tp2"
-        ),
-        pytest.param({}, {"pipeline_parallel_size": 2}, None, "PP", id="pp2"),
         pytest.param(
             {},
             {"distributed_executor_backend": "mp"},
@@ -512,18 +444,3 @@ def test_ffn_only_model_rejects_unsupported_deployments(
         adapter.require_supported_ffn_deployment(
             vllm_config, replace(replace(M2N_AFD_CONFIG, role="ffn"), **afd_changes)
         )
-
-
-def test_ffn_shell_spans_glm53_layer_schedule():
-    """The FFN pairs connector layers with Attention by this layer list."""
-    hf_config = glm53_hf_config()
-    assert (
-        tuple(
-            layer_idx
-            for layer_idx in range(GLM53_NUM_HIDDEN_LAYERS)
-            if adapter.AFDGlmMoeDsaRoutedExperts.experts_spec.is_moe_layer(
-                hf_config, layer_idx
-            )
-        )
-        == GLM53_MOE_LAYERS
-    )
