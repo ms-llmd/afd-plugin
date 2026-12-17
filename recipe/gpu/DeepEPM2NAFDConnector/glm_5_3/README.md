@@ -11,10 +11,11 @@ prefill_decode_colocation/
 ├── 4a4f_graph_dp4tp1.sh             # MXFP4xFP8, graph, one 8-GPU node
 ├── 4a4f_graph_mtp_dp4tp1.sh         # MXFP4xFP8, graph, MTP on Attention
 ├── 4a4f_dbo_dp4tp1.sh               # MXFP4xFP8, DBO, MODE=graph (default) or eager
-├── 4a4f_mtp_dbo_dp4tp1.sh           # MXFP4xFP8, MTP + DBO, MODE=graph (default) or eager
-├── multipod_4a4f_4a4f_fp8_graph.sh  # block-128 FP8, graph, two 8-GPU pods
-└── multipod_4a4f_4a4f_fp8_dbo.sh    # block-128 FP8, DBO, two 8-GPU pods
+└── 4a4f_mtp_dbo_dp4tp1.sh           # MXFP4xFP8, MTP + DBO, MODE=graph (default) or eager
 ```
+
+The block-128 FP8 checkpoint runs as the AFD decode of a prefill/decode
+deployment: see [`prefill_decode_disaggregation/`](prefill_decode_disaggregation/README.md).
 
 The native vLLM control on the same node is
 [`baseline/glm_5_3/native_dp8.sh`](../../baseline/glm_5_3/native_dp8.sh).
@@ -24,11 +25,11 @@ The native vLLM control on the same node is
 | Checkpoint | Size | Routed experts on the FFN | Recipe |
 | --- | --- | --- | --- |
 | `RedHatAI/GLM-5.3-MXFP4xFP8` | 415 GB | MXFP4, FFN `--moe-backend humming` (W4A8 Humming, `deepep_v2` wire), FP8 payload; about 96 GB per FFN rank at 4 ranks | `4a4f_*` |
-| `zai-org/GLM-5.3` | 756 GB | block-128 FP8, FFN `--moe-backend deep_gemm`, FP8 payload; about 91 GB per FFN rank at 8 ranks | `multipod_4a4f_4a4f_fp8_graph.sh`, `multipod_4a4f_4a4f_fp8_dbo.sh` |
+| `zai-org/GLM-5.3` | 756 GB | block-128 FP8, FFN `--moe-backend deep_gemm`, FP8 payload; about 91 GB per FFN rank at 8 ranks | [`prefill_decode_disaggregation/`](prefill_decode_disaggregation/README.md) |
 
 ## Defaults
 
-| Setting | All recipes |
+| Setting | `prefill_decode_colocation/` recipes |
 | --- | --- |
 | `--max-num-seqs` | 64 per Attention DP rank (128 in the DBO recipes) |
 | `--max-num-batched-tokens` | 4096 |
@@ -68,7 +69,7 @@ The native vLLM control on the same node is
 - SM100 (GB200): with `deep_gemm` the payload is FP8 and the FFN reports
   whether it takes UE8M0 scales in the startup handshake. The GLM FP8
   recipes are not validated on SM100.
-- The FP8 recipe needs DeepGEMM (see the connector guide). The MXFP4 recipes
+- The FP8 P/D recipes need DeepGEMM (see the connector guide). The MXFP4 recipes
   do not; leave vLLM's bundled DeepGEMM in place for the DSA indexer.
 - `vllm/vllm-openai:v0.34.0` ships an `nvidia-nccl-cu13` wheel that
   afdEP-comm compiles against as is; export `AFDEP_NCCL_ROOT` and
@@ -82,8 +83,7 @@ The native vLLM control on the same node is
   next layer's RMSNorm, so Attention TP > 1 is rejected.
 - MTP (`4a4f_graph_mtp_dp4tp1.sh`) runs the native draft model on the
   Attention ranks; only the Attention role takes the speculative config.
-- DBO (`4a4f_dbo_dp4tp1.sh`, `4a4f_mtp_dbo_dp4tp1.sh`,
-  `multipod_4a4f_4a4f_fp8_dbo.sh`) micro-batches decode
+- DBO (`4a4f_dbo_dp4tp1.sh`, `4a4f_mtp_dbo_dp4tp1.sh`) micro-batches decode
   steps only, eager or with CUDA graphs: `--dbo-prefill-token-threshold` must
   stay above `--max-num-batched-tokens`, because micro-batched GLM prefill is
   not yet correct. With MTP, verification steps split on request boundaries,

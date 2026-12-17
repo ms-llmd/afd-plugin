@@ -237,7 +237,7 @@ This matrix records the GPU deployments that `main` runs and which of them
 already have a standalone FFN service case. It is the baseline for
 [RFC #641](https://github.com/vllm-project/afd-plugin/issues/641). It covers
 every recipe under `recipe/gpu/**` (not the shared launcher in `common/`) and
-every GPU case in `tests/e2e/models/*/cases.py`: 44 recipes,
+every GPU case in `tests/e2e/models/*/cases.py`: 42 recipes,
 62 single-deployment cases and 16 multi-pod cases. Each recipe and case
 appears in exactly one row.
 A row is connector × model × layout, with one column per mode; graph means
@@ -275,7 +275,6 @@ table marks service cases.
 | Qwen3.6-35B-A3B | 2A2F | S | S | – | – | `afd-deepep-m2n-{eager,graph}-2a2f`, `afd-deepep-m2n-faas-{eager,graph}-2a2f` |
 | Qwen3.6-35B-A3B | 2A2F, Attention TP2 | – | S | – | – | `afd-deepep-m2n-graph-tp2-2a2f`, `afd-deepep-m2n-faas-graph-tp2-2a2f` |
 | GLM-5.3-MXFP4xFP8, FFN `--moe-backend humming` | 4A4F | V | V | R | R | `afd-deepep-m2n-faas-{eager,graph}-4a4f`, `4a4f_{eager,graph,graph_mtp,dbo,mtp_dbo}_dp4tp1.sh` |
-| GLM-5.3 (block-128 FP8), FFN `--moe-backend deep_gemm` | 2 pods: 4A4F,4A4F | – | R | R | R | `multipod_4a4f_4a4f_fp8_{graph,dbo}.sh` |
 | GLM-5.3 (block-128 FP8), FFN `--moe-backend deep_gemm` | P/D: native prefill pods + AFD decode `0A4F,0A4F,4A0F,4A0F` (gb200) or `0A8F,0A8F,8A0F,8A0F` (h100); two prefill instances + `0A4F,4A0F` | – | R | – | R | `multipod_pd_afd_fp8.sh`, `multipod_pd_afd_mtp_fp8.sh`, `multipod_2p_afd_mtp_fp8.sh` |
 | DeepSeek-V4-Flash, FFN `--moe-backend marlin` | 2A2F | V | V | – | – | `afd-dsv4-flash-deepep-m2n-faas-{eager,graph}-2a2f`, `2a2f_{eager,graph}_dp2tp1.sh` |
 
