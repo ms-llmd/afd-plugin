@@ -47,6 +47,7 @@ WORKER_RECIPES = launcher_recipes(
     f"P2pNcclAFDConnector/*/{STAGE}/*.sh",
 )
 QWEN3_GRAPH = M2N / "qwen3_30b_a3b" / STAGE / "2a2f_graph_dp2tp1.sh"
+GLM_GRAPH = M2N / "glm_5_3" / STAGE / "4a4f_graph_dp4tp1.sh"
 P2P_QWEN3 = P2P / "qwen3_30b_a3b" / STAGE / "2a2f_graph_dp2tp1.sh"
 SERVICE = "-m afd_plugin.ffn_faas serve /models/m --backend gpu-deepep-m2n "
 FFN_HEAD = "--master-addr=vllm-ffn-dp-service"
@@ -182,6 +183,18 @@ def test_ffn_service_runs_one_torchrun_node_per_ffn_pod(
     # Every rank keeps the total DP size; torchrun's RANK gives its DP rank.
     assert "--data-parallel-size 2 " in ffn
     assert "--headless" not in ffn and "--data-parallel-size-local" not in ffn
+
+
+@pytest.mark.parametrize(("pod", "api_servers"), [("AFD_0", "1"), ("AFD_1", "0")])
+def test_only_the_lead_attention_pod_serves_the_api(pod: str, api_servers: str) -> None:
+    """vLLM rejects API servers on a headless pod, and the FFN service's parser
+    rejects the front-end flag, so the launcher overrides or drops the
+    recipe's ``--api-server-count``."""
+    commands_by_log = commands(GLM_GRAPH, LAYOUT="4A4F,4A4F", POD=pod)
+    ffn, attention = commands_by_log["ffn.log"], commands_by_log["attn.log"]
+
+    assert attention.rsplit("--api-server-count ", 1)[1].startswith(api_servers)
+    assert "--api-server-count" not in ffn
 
 
 @pytest.mark.parametrize(
