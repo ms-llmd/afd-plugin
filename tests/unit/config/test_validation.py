@@ -315,6 +315,10 @@ def test_routed_transport_requires_deepseek_v4_attention_tp1(mrv2_config, archit
         pytest.param("AFDQwen3MoeRoutedExperts", True, id="afd-qwen3-moe-routed"),
         pytest.param("DeepseekV2ForCausalLM", True, id="deepseek-v2"),
         pytest.param("AFDDeepseekV2ForCausalLM", True, id="afd-deepseek-v2"),
+        pytest.param("GlmMoeDsaForCausalLM", True, id="glm-moe-dsa"),
+        pytest.param("AFDGlmMoeDsaForCausalLM", True, id="afd-glm-moe-dsa"),
+        # The FFN-only model the routed-experts architecture map selects.
+        pytest.param("AFDGlmMoeDsaRoutedExperts", True, id="afd-glm-routed-experts"),
         pytest.param("DeepseekV2RoutedExperts", True, id="deepseek-v2-routed"),
         pytest.param("AFDDeepseekV2RoutedExperts", True, id="afd-deepseek-v2-routed"),
         pytest.param("DeepseekV3ForCausalLM", False, id="deepseek-v3"),

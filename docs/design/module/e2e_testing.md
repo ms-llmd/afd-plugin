@@ -278,10 +278,13 @@ five each. Unfiltered DeepSeek module collection includes its ten DeepEP and
 FFN service IDs even on NPU; NPU runs select the P2P entry or
 explicit node IDs. The local-only TP2 Graph + DBO case is outside the seven-case
 ready/merge CI gate. Qwen3.6 MoE's DeepEP M2N and standalone FFN service entries
-add three GPU-only cases each. Every DeepEP M2N case has a standalone FFN
-service twin (`afd-deepep-m2n-faas-*`); the `vllm serve` M2N cases remain for
-comparison until the GPU FFN Worker path is removed
-([RFC #641](https://github.com/vllm-project/afd-plugin/issues/641)).
+add three GPU-only cases each. Every DeepEP M2N case of these three families
+has a standalone FFN service twin (`afd-deepep-m2n-faas-*`); the `vllm serve`
+M2N cases remain for comparison until the GPU FFN Worker path is removed
+([RFC #641](https://github.com/vllm-project/afd-plugin/issues/641)). The
+GLM-5.3 entry (`tests/e2e/models/glm_5_3`, 8 GPUs, outside CI) runs its AFD
+cases on the FFN service only (`afd-deepep-m2n-faas-{eager,graph}-4a4f`),
+with no `vllm serve` twin, next to a native DP8 baseline.
 
 GPU cases gate accuracy, service liveness and cleanup. AFD GPU graph/DBO
 cases additionally use a test-only worker extension to collect bounded per-rank
