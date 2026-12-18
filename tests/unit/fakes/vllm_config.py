@@ -269,6 +269,7 @@ def m2n_vllm_config(
             dtype=torch.bfloat16,
             enforce_eager=True,
             get_num_experts=lambda: M2N_NUM_EXPERTS,
+            get_num_experts_per_tok=lambda: M2N_TOP_K,
             hf_config=text_config,
             hf_text_config=text_config,
         ),
@@ -347,6 +348,38 @@ def npu_dspark_config(*, role="attention", draft_eager=True, tp_size=1):
     config.model_config.hf_text_config.n_routed_experts = hf.n_routed_experts
     config.scheduler_config.max_num_seqs = 2
     return config
+
+
+V41_CHECKPOINT = "deepseek-ai/DeepSeek-V4.1-Flash"
+
+
+def v41_speculative_config(
+    *,
+    method: str = "dspark",
+    architecture: str = "DSparkV41DraftModel",
+    adaptive: bool = False,
+    model: str = V41_CHECKPOINT,
+    revision: str | None = None,
+    target_revision: str | None = None,
+):
+    """A vLLM speculative config as DeepSeek-V4.1's checkpoint resolves it.
+
+    The defaults are ``{"method": "dspark"}``: vLLM points the draft at the
+    target checkpoint and names its architecture after the target's model
+    type. ``model`` and ``revision`` are the speculative config's own.
+    """
+    return SimpleNamespace(
+        use_dspark=lambda: method == "dspark",
+        target_model_config=SimpleNamespace(
+            model=V41_CHECKPOINT, revision=target_revision
+        ),
+        draft_model_config=SimpleNamespace(
+            model=model,
+            revision=revision,
+            hf_config=SimpleNamespace(architectures=[architecture]),
+        ),
+        enable_adaptive_verification=adaptive,
+    )
 
 
 def mrv2_vllm_config(
