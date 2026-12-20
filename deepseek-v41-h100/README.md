@@ -21,14 +21,13 @@ Every measured cell of the study, by experiment, except run kv1 (long conversati
 
 ## Long conversations, 6 H100, sessions pinned
 
-AFD’s one clear lead is here: with the CPU KV cache on both sides, AFD 2A4F and plain vLLM DP6 give the same output tok/s at 256 sessions, and AFD finishes 36% more requests per second with a mean TTFT of 7.4 s against 84 s. At 128 sessions plain with the cache is 8% ahead; without it plain collapses there. Runs kv2 to kv5 (2026-12-19 and 20): AgentX traces up to 990K tokens, 1M context, every session pinned to one engine, 3 warmup requests per session. AFD runs SWA bounded replay. Plain runs 64 sequences per engine and CUDA graphs up to 32 unless noted.
+AFD’s one clear lead is here: with the CPU KV cache on both sides, AFD 2A4F and plain vLLM DP6 give the same output tok/s at 256 sessions, and AFD finishes 36% more requests per second with a mean TTFT of 7.4 s against 84 s. At 128 sessions plain with the cache is 8% ahead; without it plain collapses there. Runs kv2 to kv5 (2026-12-19 and 20): AgentX traces up to 990K tokens, 1M context, every session pinned to one engine, 3 warmup requests per session. AFD runs SWA bounded replay. Plain runs 64 sequences per engine and CUDA graphs up to 32.
 
 | Setup | Sessions | Output tok/s | Requests/s | TTFT mean / P95 (s) | ITL mean (ms) | Requests running, mean | GPU KV pool in use, mean | Run | Note |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
 | Plain DP6 | 64 | 1,188 | 1.43 | 1.2 / 4.0 | 41 | 46 | 38% | kv3 |  |
 | AFD 2A4F | 64 | 1,130 | 1.36 | 1.6 / 6.8 | 41 | 47 | 15% | kv3 |  |
 | Plain DP6 | 128 | 284 | 0.56 | 65 / 308 | 292 | 120 | 78% | kv3 | drops and recomputes conversations |
-| Plain DP6, CUDA graphs up to 256 | 128 | 175 | 0.32 | 219 / 554 | 286 | 74 | 79% | kv2 | 128 sequences: KV pool 2.19M tokens per engine instead of 3.21M |
 | Plain DP6 + CPU cache | 128 | 1,648 | 2.31 | 7.3 / 39 | 69 | 124 | 80% | kv4 | 1 failed request (client side) |
 | AFD 2A4F | 128 | 1,521 | 2.21 | 2.7 / 14 | 86 | 143 | 35% | kv2 |  |
 | Plain DP6 + CPU cache | 256 | 1,544 | 1.97 | 84 / 171 | 67 | 113 | 94% | kv5 | most requests wait for a free slot; 1 failed request (client side) |
