@@ -11,9 +11,13 @@ Terms used below:
 - **CPU cache**: vLLM's OffloadingConnector (TieringOffloadingSpec, 4 blocks per chunk) with 64 GiB of host
   memory per engine for KV.
 - **Replay**: vLLM's SWA bounded replay for V4.1 prefill; AFD runs it only with a change that is not merged
-  yet (runs kv2 to kv5 and bal1).
+  yet, branch [`feat/deepseek-v41-bounded-replay`](https://github.com/ms-llmd/afd-plugin/tree/feat/deepseek-v41-bounded-replay) (runs kv2 to
+  kv5, bal1, dbo1 and dbo2).
+- **DBO**: dual batch overlap. Each decode step is split into two microbatches, so one half's Attention runs
+  while the other half's experts run on the FFN GPUs. On the V4.1 Attention only with a change that is not
+  merged, branch [`feat/deepseek-v41-dbo`](https://github.com/ms-llmd/afd-plugin/tree/feat/deepseek-v41-dbo) (built on the replay branch).
 
-Every measured cell of the study, by experiment, newest experiment first. Plain vLLM leads on the short traces once its sessions are pinned, in P/D, and in decode-only runs until its KV cache is full. AFD’s one clear lead is with long conversations at 256 sessions, where it finishes 36% more requests per second at the same output tokens/s. All runs: DeepSeek-V4.1-Flash on H100 80 GB with vLLM 0.34.0; every AgentX cell is one 15-minute window, with output tok/s summed over the deployment. AgentX: agentx-harness 1.0.14 on the dataset semianalysisai/cc-traces-weka-062126 (revision 23f152f6); AFD runs use the plugin's CUDA DeepSeek-V4.1 adapter (vllm-project/afd-plugin#758).
+Every measured cell of the study, by experiment. Plain vLLM leads on the short traces once its sessions are pinned, in P/D, and in decode-only runs until its KV cache is full. AFD’s one clear lead is with long conversations at 256 sessions, where it finishes 36% more requests per second at the same output tokens/s. DBO on the AFD Attention adds at most 8% decode output. All runs: DeepSeek-V4.1-Flash on H100 80 GB with vLLM 0.34.0; every AgentX cell is one 15-minute window, with output tok/s summed over the deployment. AgentX: agentx-harness 1.0.14 on the dataset semianalysisai/cc-traces-weka-062126 (revision 23f152f6); AFD runs use the plugin's CUDA DeepSeek-V4.1 adapter (vllm-project/afd-plugin#758).
 
 ## Long conversations, 6 H100, sessions pinned
 
@@ -125,7 +129,20 @@ These points measured AFD’s decode steps to predict what DBO would gain; there
 | 16K | 256 | 128 | 5,136 | 48 |
 | 16K | 512 | 256 | 7,571 | 63 |
 
-DBO does not run on the CUDA V4.1 Attention yet. Read from the profiler traces of these points (each with the point at half its load), the predicted DBO step is:
+## DBO on the V4.1 Attention, 6 H100, decode-only
+
+DBO adds at most 7.6% decode output and loses about 3% at 32 and at 256 requests per Attention GPU; the answers do not change (full GSM8K 92.7% with DBO, 92.3% without). Runs dbo1 and dbo2 (2026-12-20): AFD 2A4F with the DBO change of branch `feat/deepseek-v41-dbo`, decode steps split into two microbatches, prefill faked, the points of run bal1.
+
+| Context (tokens) | Requests per Attention rank | Output tok/s without DBO | Output tok/s with DBO | Change |
+| --- | ---: | ---: | ---: | ---: |
+| 128K | 32 | 2,188 | 2,129 | −2.7% |
+| 128K | 64 | 3,034 | 3,134 | +3.3% |
+| 128K | 128 | 3,968 | 4,268 | +7.6% |
+| 16K | 64 | 3,587 | 3,616 | +0.8% |
+| 16K | 128 | 5,155 | 5,517 | +7.0% |
+| 16K | 256 | 7,565 | 7,330 | −3.1% |
+
+The profiler traces of run bal1 predicted more (each point read against the point at half its load):
 
 | Context (tokens) | Per Attention rank | Step without DBO (ms) | FFN / Attention compute | Predicted step with DBO (ms) | Predicted gain |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -134,8 +151,12 @@ DBO does not run on the CUDA V4.1 Attention yet. Read from the profiler traces o
 | 16K | 128 | 44.8 | 1.50 | 36.0 | 1.25x |
 | 16K | 256 | 59.7 | 1.22 | 54.4 | 1.10x |
 
+Measured with DBO, the GPU step got only 1.02 to 1.13 times shorter: the round trip between Attention and FFN stays exposed with two microbatches, and DBO adds about 2 ms of host time per step.
+
 ## Answer checks
 
 With replay on the AFD side, the repo's DeepSeek-V4.1 E2E entry passed (native control, AFD 2A4F eager and graph with the logprob check, the DSpark case), and the full GSM8K set (1,319 questions, 8-shot) scored 93.0% with replay, 92.9% without it and 92.6% on plain vLLM DP6. Prefill of one cold prompt took 12.1 s with replay against 22.4 s without at 250K tokens, and 59.7 s against 154.3 s at 980K.
+
+DBO kept the answers (run dbo1): 16 of 16 long-context recall prompts of 53K to 133K tokens right, decoded together, and full GSM8K 92.7% with DBO (graph and eager) against 92.3% without.
 
 Every AgentX number above comes from the cell's AgentX summary (`summary.json`).
