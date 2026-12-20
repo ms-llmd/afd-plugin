@@ -352,8 +352,9 @@ via `AFD_NPU_DSV41_WATCH_API_PORT`, `AFD_NPU_DSV41_WATCH_AFD_PORT`,
 ## DSV4.1 Flash CUDA qualification
 
 `tests/e2e/models/deepseek_v41_flash/test_gpu.py` runs DeepSeek-V4.1-Flash on
-six CUDA GPUs, text only (`--language-model-only`, no SWA bounded replay,
-prefix caching off, 4096 context, 8 sequences, 1024 batch budget). The native
+six CUDA GPUs, text only (`--language-model-only`, SWA bounded replay on as
+by vLLM's default, prefix caching off, 4096 context, 8 sequences, 1024 batch
+budget). The native
 control runs vLLM DP6/EP6; the AFD cases run 2A4F over `DeepEPM2NAFDConnector`
 with the gate on Attention and the FFN on the standalone FFN service. Both
 paths run the MXFP4 experts on Marlin. Each case runs two rounds of 10
@@ -362,8 +363,9 @@ the entry first runs the native control, and the AFD eager and graph cases
 compare each concurrent round with the control's over the top 20 candidates of
 every generated token: on average a case must list at least 0.84 of the
 control's candidates, with a logprob gap of at most 0.6 over the candidates
-both list. On H100, native runs share 0.87 to 0.90 of the candidates at 0.39
-to 0.45 apart, and correct AFD runs 0.86 to 0.90 at 0.37 to 0.47. With the
+both list. On H100, with and without SWA bounded replay, native runs share
+0.87 to 0.90 of the candidates at 0.37 to 0.45 apart, and correct AFD runs
+0.86 to 0.90 at 0.37 to 0.47. With the
 FFN's routed experts of one MoE layer returning zero, every answer is still
 right, but the run shares 0.78 to 0.80 at 0.73 to 0.77 apart. To run one AFD
 case from the module CLI, set `AFD_GPU_DSV4_E2E_NATIVE_REFERENCE` to the

@@ -15,7 +15,7 @@ LAYOUT=${LAYOUT:-2A4F}
 MODEL_PATH=${MODEL_PATH:-/path/model_weights/DeepSeek-V4.1-Flash}
 # Verify graphs hold 6 tokens per request: 48,96,192,384 = 8 to 64 requests.
 MODE=graph CUDAGRAPH_CAPTURE_SIZES=${CUDAGRAPH_CAPTURE_SIZES:-48,96,192,384}   # ascending
-SERVE_ARGS=(--enable-ep-weight-filter --tokenizer-mode deepseek_v41 --language-model-only --no-swa-bounded-replay
+SERVE_ARGS=(--enable-ep-weight-filter --tokenizer-mode deepseek_v41 --language-model-only
             --no-enable-prefix-caching --max-num-seqs 64 --max-num-batched-tokens 4096 --max-model-len 4096)
 # FFN only: the MXFP4 routed experts and their SwiGLU clamp run on vLLM's
 # Marlin kernel. A --moe-backend in FFN_ARGS overrides it.

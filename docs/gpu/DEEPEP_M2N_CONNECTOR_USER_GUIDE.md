@@ -40,9 +40,11 @@ Supported models:
   `afd_process_group_timeout_s`. See the
   [DeepSeek-V4-Flash recipes](../../recipe/gpu/DeepEPM2NAFDConnector/deepseek_v4_flash/README.md).
 - DeepSeek-V4.1 (`DeepseekV41ForCausalLM`), text-only with
-  `--language-model-only` and `--no-swa-bounded-replay`, at Attention TP 1 and
-  without DBO. Attention runs the gate, the shared experts and Engram; the FFN
-  builds only the routed experts. On the FFN, set `--moe-backend marlin` for
+  `--language-model-only`, at Attention TP 1 and without DBO. Attention runs
+  the gate, the shared experts and Engram; the FFN builds only the routed
+  experts. SWA bounded replay, vLLM's default, works: in a prefill step the
+  layers after the last KV source send only each request's last window to
+  the FFN. On the FFN, set `--moe-backend marlin` for
   the MXFP4 experts. Attention keeps the Engram tables (about 190 GiB) in
   host memory. DSpark speculative decoding (`{"method":"dspark"}`) runs on
   Attention alone, with the drafter's experts whole on each Attention rank;

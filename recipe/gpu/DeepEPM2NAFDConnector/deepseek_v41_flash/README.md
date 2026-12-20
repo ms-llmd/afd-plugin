@@ -21,7 +21,7 @@ prefill_decode_colocation/
 | `--max-num-batched-tokens` | 4096 |
 | `--max-model-len` | 4096 |
 | `CUDAGRAPH_CAPTURE_SIZES` | 8,16,32,64; DSpark: 48,96,192,384 (8 to 64 requests of 6 tokens) |
-| Model flags (`SERVE_ARGS`) | `--tokenizer-mode deepseek_v41 --language-model-only --no-swa-bounded-replay --no-enable-prefix-caching` |
+| Model flags (`SERVE_ARGS`) | `--tokenizer-mode deepseek_v41 --language-model-only --no-enable-prefix-caching` |
 | FFN `--moe-backend` (`FFN_ARGS`) | `marlin` |
 | Payload | BF16 (no `connector_extra_config`) |
 
@@ -41,8 +41,14 @@ tokens and one 8-token graph.
 - Attention keeps the Engram tables (about 190 GiB) in host memory, shared by
   its DP ranks through `/dev/shm`: plan a memory-backed `/dev/shm` of at least
   200 GiB and a pod memory limit above it.
-- Attention runs text only (`--language-model-only`), without SWA bounded
-  replay; the AFD V4.1 Attention model rejects the rest.
+- Attention runs text only (`--language-model-only`); the AFD V4.1 Attention
+  model rejects image input.
+- SWA bounded replay, vLLM's default, stays on: when Attention prefills a
+  long prompt, the layers after layer 20 run on each request's last 128
+  tokens only, and only those rows go to the FFN. On H100 one Attention rank
+  prefilled a cold 250K-token prompt 1.85 times as fast as with
+  `--no-swa-bounded-replay` (980K tokens: 2.6 times), with the same GSM8K
+  score.
 - The FFN runs the experts and their SwiGLU clamp on vLLM's Marlin kernel.
 - Use the DeepGEMM bundled in the vLLM wheel. An installed external
   `deep_gemm` takes precedence, and older builds fail V4.1's indexer during
@@ -60,12 +66,13 @@ FFN gets no speculative config. Attention accepts only the drafter stored in
 the target checkpoint: leave `model` out of the speculative config, and give
 it the target's `--revision` if the target has one.
 
-With vLLM 0.34.0, on `95c3d1f9` plus the DSpark change committed as `a6197d45`
-(the same `afd_plugin/` tree and recipe script), H100 runs of this recipe at
-1A4F and 2A4F scored 94% on 100 GSM8K questions and accepted 46-47% of drafted
-tokens, as plain vLLM with DSpark does. They did not use the defaults above:
-each Attention rank ran 128 sequences (`--max-num-seqs 128` and one more graph
-size, 768), with prefix caching and a 256K context. The E2E case
+With vLLM 0.34.0, on `95c3d1f9` plus the DSpark change committed as
+`a6197d45`, H100 runs of this recipe at 1A4F and 2A4F scored 94% on 100 GSM8K
+questions and accepted 46-47% of drafted tokens, as plain vLLM with DSpark
+does. They did not use the defaults above: each Attention rank ran 128
+sequences (`--max-num-seqs 128` and one more graph size, 768), with prefix
+caching and a 256K context, and the recipe then passed
+`--no-swa-bounded-replay`. The E2E case
 `afd-dsv41-flash-deepep-m2n-faas-dspark-graph-2a4f` runs the same deployment
 with the E2E budget (8 sequences, one 48-token graph) and checks that every
 Attention rank keeps a share of its drafts

@@ -12,6 +12,12 @@ builds only the experts (``AFDDeepseekV41RoutedExperts``).
 DSpark speculative decoding runs on Attention alone: vLLM's drafter (the
 checkpoint's ``mtp.*`` stages) builds its own experts through the same name,
 and ``use_local_drafter_experts`` keeps all of them on each Attention rank.
+
+SWA bounded replay stays vLLM's own too: in an eager prefill step the layers
+from the last KV source on run on each request's last window only, under a
+forward context of their own. ``AFDDecoderReplayLayers`` gives that context the
+step's AFD metadata, so those layers send their fewer rows through the same
+transaction.
 """
 
 from collections.abc import Iterable, Iterator
@@ -24,13 +30,16 @@ import torch.nn as nn
 from vllm.config import VllmConfig
 from vllm.config.kernel import MEGA_MOE_BACKENDS
 from vllm.model_executor.layers import fused_moe
+from vllm.model_executor.layers.fused_moe.moe_output import MoEOutput
 from vllm.models.deepseek_v4.nvidia import model as v4_native
+from vllm.models.deepseek_v41.decoder_replay_layers import DecoderReplayLayers
 from vllm.models.deepseek_v41.nvidia import model as native
 from vllm.models.deepseek_v41.nvidia import vl_model as native_vl
 from vllm.platforms import current_platform
 from vllm.transformers_utils.configs.deepseek_v41 import DeepseekV41Config
 
 from afd_plugin.config import DEEPEP_M2N_CONNECTORS, AFDConfig, parse_afd_config
+from afd_plugin.forward_context import get_afd_metadata_from_forward_context
 from afd_plugin.model_executor.ffn.experts_shell import (
     AFDFFNExpertsModel,
     FFNExpertsSpec,
@@ -93,13 +102,6 @@ def _validate_supported_config(
     _validate_speculative_decoding(vllm_config, afd_config)
     if not afd_config.is_attention_server:
         return
-    # In eager prefill steps, vLLM runs the layers after the last KV source on
-    # a replay batch of fewer tokens; the FFN expects the same tokens in every
-    # layer of a step.
-    if vllm_config.cache_config.swa_bounded_replay:
-        raise RuntimeError(
-            "AFD DeepSeek-V4.1 requires --no-swa-bounded-replay",
-        )
     # The specialized decode runs its own MoE kernels, past the remote experts.
     if vllm_config.additional_config.get("decode_backend", "auto") != "auto":
         raise RuntimeError(
@@ -180,6 +182,46 @@ def _build_experts(vllm_config: VllmConfig, _layer_idx: int, prefix: str) -> nn.
     return block
 
 
+class AFDDecoderReplayLayers(DecoderReplayLayers):
+    """vLLM's replay layers, whose replay batch sends through the step's AFD
+    transaction.
+
+    With SWA bounded replay, an eager prefill step runs the layers from the
+    last KV source on (20 to 39 in DeepSeek-V4.1-Flash) on each request's last
+    window only. vLLM's model state builds that replay batch a forward context
+    of its own, with its own attention metadata, and the layers run under it.
+    The remote experts read the AFD metadata from the current forward context,
+    so the replay batch's context gets the step's. DeepEP M2N plans a step by
+    the most rows an Attention rank sends, and every layer is an exchange of
+    its own, so the replay layers send their fewer rows under the same plan.
+    """
+
+    # Patch reason: vLLM creates the replay batch's forward context where the
+    # AFD metadata provider does not see it, so the replay layers' remote
+    # experts would find no AFD metadata.
+    # Patch functionality: before the layers run, give the replay batch's
+    # context the AFD metadata of the forward it belongs to, then run vLLM's
+    # call unchanged.
+    # Signature: matches upstream; no added parameters.
+    # Upstream: vLLM v0.34.0, vllm/models/deepseek_v41/decoder_replay_layers.py,
+    # DecoderReplayLayers.__call__.
+    # Commit: 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
+    # Delegation exception: the upstream call stays in super(); only the
+    # metadata hand-over is AFD's. Remove when vLLM creates the replay batch's
+    # context through a hook a plugin can extend.
+    def __call__(
+        self, hidden_states: torch.Tensor | MoEOutput, *states: torch.Tensor | None
+    ) -> tuple[torch.Tensor, ...]:
+        # ### PATCH START: the replay batch shares the step's AFD metadata.
+        replay_batch = self.replay_batch
+        if replay_batch is not None:
+            replay_batch.forward_context.additional_kwargs["afd_metadata"] = (
+                get_afd_metadata_from_forward_context()
+            )
+        # ### PATCH END: the replay batch shares the step's AFD metadata.
+        return super().__call__(hidden_states, *states)
+
+
 class AFDDeepseekV41RoutedExperts(AFDFFNExpertsModel):
     """FFN-only DeepSeek-V4.1 model for the DeepEP M2N connector."""
 
@@ -197,11 +239,14 @@ class AFDDeepseekV41ForCausalLM(AFDCausalLMHooks, native_vl.DeepseekV41ForCausal
     """vLLM's DeepSeek-V4.1 causal LM whose routed experts run on the FFN role."""
 
     # Patch reason: vLLM's V4.1 MoE block builds its routed experts locally,
-    # through DeepSeek V4's FusedMoEFactory name.
+    # through DeepSeek V4's FusedMoEFactory name, and its replay layers run
+    # under a forward context without AFD metadata.
     # Patch functionality: while vLLM's constructor runs,
     # use_remote_experts_factory() sends that name's calls to build_expert().
     # vLLM's router scales the top-k weights, so the runner does not scale the
-    # output.
+    # output. The replay layers vLLM built, if any, are rebuilt as
+    # AFDDecoderReplayLayers from the same arguments, before vLLM's model
+    # state reads them.
     # Signature: matches upstream; no added parameters.
     # Upstream: vLLM v0.34.0, vllm/models/deepseek_v41/nvidia/vl_model.py
     # Commit: 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
@@ -218,6 +263,17 @@ class AFDDeepseekV41ForCausalLM(AFDCausalLMHooks, native_vl.DeepseekV41ForCausal
 
         with use_remote_experts_factory(v4_native, remote_experts):
             super().__init__(vllm_config=vllm_config, prefix=prefix)
+        text_model = self.language_model.model
+        replay_layers = text_model.decoder_replay_layers
+        if replay_layers is not None:
+            text_model.decoder_replay_layers = AFDDecoderReplayLayers(
+                replay_layers.window,
+                replay_layers.run_layers,
+                replay_layers.write_batch_kv,
+                replay_layers.metadata_prefixes,
+                replay_layers.first_swa_prefix,
+                replay_layers.has_early_aux,
+            )
 
     # The remote experts hold no parameters; the FFN role loads their tensors.
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
@@ -236,6 +292,7 @@ class AFDDeepseekV41ForCausalLM(AFDCausalLMHooks, native_vl.DeepseekV41ForCausal
 
 
 __all__ = [
+    "AFDDecoderReplayLayers",
     "AFDDeepseekV41ForCausalLM",
     "AFDDeepseekV41RoutedExperts",
     "use_local_drafter_experts",

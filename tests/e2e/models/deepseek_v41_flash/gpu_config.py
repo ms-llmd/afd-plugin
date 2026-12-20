@@ -37,7 +37,10 @@ DSV41_GPU_ANSWER_REPETITIONS = 8
 # mean logprob gap over the shared ones. Set on H100 from three native runs and
 # four AFD runs (eager and graph, twice each): native against native shares 0.87
 # to 0.90 at 0.39 to 0.45 apart, AFD against native 0.86 to 0.90 at 0.37 to
-# 0.47. With the FFN's routed experts of one MoE layer returning zero, every
+# 0.47. With SWA bounded replay on, two more native runs and one more run of
+# each AFD case stay inside: native against native 0.88 to 0.90 at 0.37 to
+# 0.43, AFD against native 0.88 to 0.90 at 0.39 to 0.43.
+# With the FFN's routed experts of one MoE layer returning zero, every
 # answer is still right, but the run shares 0.78 to 0.80 at 0.73 to 0.77 apart;
 # 0.9 of one layer's output stays within the noise.
 DSV41_GPU_TOP_LOGPROBS = 20
@@ -88,8 +91,10 @@ DSV41_GPU_SCENARIOS = tuple(DSV41_GPU_SCENARIO_SETTINGS)
 DSV41_GPU_AFD_SCENARIOS = (DSV41_GPU_EAGER_SCENARIO, DSV41_GPU_GRAPH_SCENARIO)
 DSV41_GPU_LOGPROB_SCENARIOS = (DSV41_GPU_NATIVE_SCENARIO, *DSV41_GPU_AFD_SCENARIOS)
 
-# Text only, without SWA bounded replay: the AFD V4.1 Attention model rejects
-# the rest, and the native control runs the same model settings.
+# Text only: the AFD V4.1 Attention model rejects image input, and the native
+# control runs the same model settings. SWA bounded replay stays on (vLLM's
+# default) for both, so a GSM8K prompt's prefill runs the layers after the
+# last KV source on its last window only.
 DSV41_GPU_COMMON_ARGS = (
     "--max-model-len",
     "4096",
@@ -98,7 +103,6 @@ DSV41_GPU_COMMON_ARGS = (
     "--tokenizer-mode",
     "deepseek_v41",
     "--language-model-only",
-    "--no-swa-bounded-replay",
     "--no-enable-prefix-caching",
     "--enable-ep-weight-filter",
     "--seed",

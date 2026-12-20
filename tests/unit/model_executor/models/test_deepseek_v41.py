@@ -12,11 +12,23 @@ torch = pytest.importorskip("torch")
 pytest.importorskip("vllm")
 
 from torch import nn  # noqa: E402
-from vllm.config import MultiModalConfig, set_current_vllm_config  # noqa: E402
+from vllm.config import (  # noqa: E402
+    CUDAGraphMode,
+    MultiModalConfig,
+    set_current_vllm_config,
+)
 from vllm.distributed import parallel_state  # noqa: E402
+from vllm.forward_context import (  # noqa: E402
+    BatchDescriptor,
+    ForwardContext,
+    override_forward_context,
+)
 from vllm.model_executor.layers import fused_moe  # noqa: E402
 from vllm.model_executor.layers.fused_moe.activation import (  # noqa: E402
     MoEActivation,
+)
+from vllm.models.deepseek_v41.decoder_replay_layers import (  # noqa: E402
+    ReplayBatch,
 )
 from vllm.models.deepseek_v41.quant_config import DeepseekV4FP8Config  # noqa: E402
 from vllm.transformers_utils.configs.deepseek_v41 import (  # noqa: E402
@@ -24,8 +36,10 @@ from vllm.transformers_utils.configs.deepseek_v41 import (  # noqa: E402
 )
 
 from afd_plugin.config import DEEPEP_M2N_CONNECTOR  # noqa: E402
+from afd_plugin.connectors import AFDForwardContextMetadata  # noqa: E402
 from afd_plugin.model_executor.ffn import remote  # noqa: E402
 from afd_plugin.model_executor.models import deepseek_v41 as adapter  # noqa: E402
+from tests.unit.fakes.connector import ProxyConnector  # noqa: E402
 from tests.unit.fakes.platform import use_cpu_moe_factory  # noqa: E402
 from tests.unit.fakes.vllm_config import (  # noqa: E402
     attention_moe_vllm_config,
@@ -41,6 +55,12 @@ SWIGLU_LIMIT = 10.0
 HIDDEN_SIZE = 16
 MOE_INTERMEDIATE_SIZE = 8
 VOCAB_SIZE = 64
+# The checkpoint's last KV source layer: with SWA bounded replay, an eager
+# prefill step runs it and the layers after it on the replay batch.
+REPLAY_START_LAYER = 20
+# One value per row of a prefill step's batch, and the rows of its replay batch.
+STEP_ROWS = (1.0, 2.0, 3.0, 4.0, 5.0, 6.0)
+REPLAY_ROWS = (1, 4, 5)
 # The checkpoint's quantization_config: MXFP8 linear layers, MXFP4 experts.
 MXFP4_QUANTIZATION = {
     "quant_method": "fp8",
@@ -200,6 +220,32 @@ class _Attention(nn.Module):
         self.swa_cache_layer = SimpleNamespace(bounded_replay=False)
 
 
+class _ReplayAttention(_Attention):
+    """The stand-in with SWA bounded replay on, as ``--swa-bounded-replay``
+    sets vLLM's attention: the model then builds its replay layers."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.swa_cache_layer = SimpleNamespace(bounded_replay=True, prefix="swa")
+        self.compress_ratio = 1
+        self.compressed_cache_prefix = None
+        self.indexer = None
+
+
+def _step_context(num_tokens: int, **additional_kwargs) -> ForwardContext:
+    """A forward context as vLLM creates one for a batch of ``num_tokens``."""
+    return ForwardContext(
+        no_compile_layers={},
+        attn_metadata={},
+        slot_mapping={},
+        additional_kwargs=additional_kwargs,
+        dp_metadata=None,
+        ubatch_slices=None,
+        batch_descriptor=BatchDescriptor(num_tokens=num_tokens),
+        cudagraph_runtime_mode=CUDAGraphMode.NONE,
+    )
+
+
 @pytest.fixture
 def cpu_m2n(monkeypatch: pytest.MonkeyPatch) -> None:
     """Build vLLM's DeepSeek-V4.1 modules on CPU as one CUDA DeepEP M2N rank."""
@@ -270,6 +316,65 @@ def test_attention_builds_vllm_v41_with_weightless_remote_experts(cpu_m2n):
     ]
     assert model.get_experts_layer_indices() == tuple(range(NUM_LAYERS))
     assert adapter.v4_native.FusedMoEFactory is fused_moe.FusedMoEFactory
+
+
+def test_replay_layers_send_their_rows_in_the_steps_transaction(
+    cpu_m2n, monkeypatch: pytest.MonkeyPatch
+):
+    """With SWA bounded replay on, the layers vLLM runs on a prefill step's
+    replay batch send only that batch's rows, through the step's connector.
+
+    Why: vLLM runs those layers under the replay batch's own forward context,
+    which it creates without AFD metadata; the remote experts read the
+    connector from the current context, so without the step's metadata there
+    the upper layers of every prefill step could not reach the FFN.
+    """
+    monkeypatch.setattr(
+        adapter.native, "_select_dsv4_attn_cls", lambda _: _ReplayAttention
+    )
+    config = _m2n_config("attention")
+    config.cache_config.swa_bounded_replay = True
+    model = _build(adapter.AFDDeepseekV41ForCausalLM, config)
+    replay_layers = model.decoder_replay_layers
+    # The layers themselves need a GPU: one remote FFN stage stands in for
+    # them, without its DBO yield (a CUDA op), and the KV write of the first
+    # replay layer is skipped.
+    monkeypatch.setattr(
+        remote, "maybe_apply_dbo_yield", lambda hidden_states, *, role: hidden_states
+    )
+    remote_stage = remote.RemoteFFNProxy(layer_idx=REPLAY_START_LAYER)
+    replay_layers.run_layers = lambda hidden_states, *_: (remote_stage(hidden_states),)
+    replay_layers.write_batch_kv = lambda *_: None
+    events: list[tuple] = []
+    step_metadata = AFDForwardContextMetadata(
+        tokens_start_loc=[0],
+        requests_start_loc=[0],
+        stage_idx=0,
+        connector=ProxyConnector(events),
+        tokens_lens=[len(STEP_ROWS)],
+        num_stages=1,
+        transaction_id="afd-0",
+        tokens_unpadded_lens=[len(STEP_ROWS)],
+    )
+    hidden_states = torch.tensor(STEP_ROWS).unsqueeze(1).expand(-1, HIDDEN_SIZE)
+    replay_rows = torch.tensor(REPLAY_ROWS)
+    replay_layers.replay_batch = ReplayBatch(
+        replay_rows, _step_context(len(REPLAY_ROWS))
+    )
+
+    with override_forward_context(
+        _step_context(len(STEP_ROWS), afd_metadata=step_metadata)
+    ):
+        (output,) = replay_layers(hidden_states)
+
+    (_, sent, context, _), (_, _, received_stage) = events
+    assert torch.equal(sent, hidden_states[replay_rows])
+    assert context.metadata.layer_idx == REPLAY_START_LAYER
+    assert context.metadata.stage_idx == received_stage == 0
+    # ProxyConnector's reply for the replay rows; vLLM leaves the others zero.
+    expected = torch.zeros_like(hidden_states)
+    expected[replay_rows] = hidden_states[replay_rows] * 0.25
+    assert torch.equal(output, expected)
 
 
 def test_attention_loads_every_checkpoint_tensor_but_the_experts(cpu_m2n):
@@ -422,7 +527,6 @@ def _supported_scope(*, is_attention: bool = True) -> SimpleNamespace:
             parallel_config=SimpleNamespace(enable_dbo=False, use_ubatching=False),
             speculative_config=None,
             lora_config=None,
-            cache_config=SimpleNamespace(swa_bounded_replay=False),
             additional_config={},
             model_config=SimpleNamespace(
                 multimodal_config=SimpleNamespace(language_model_only=True)
@@ -470,7 +574,6 @@ def _supported_scope(*, is_attention: bool = True) -> SimpleNamespace:
             "adaptive verification",
         ),
         ("vllm.lora_config", SimpleNamespace(), "LoRA"),
-        ("vllm.cache_config.swa_bounded_replay", True, "--no-swa-bounded-replay"),
         (
             "vllm.additional_config",
             {"decode_backend": "latency_specialized"},
@@ -495,7 +598,6 @@ def _supported_scope(*, is_attention: bool = True) -> SimpleNamespace:
         "target-revision-only",
         "adaptive-verification",
         "lora",
-        "bounded-replay",
         "specialized-decode",
         "image-input",
     ],
@@ -505,12 +607,11 @@ def test_unsupported_modes_fail_closed(
 ):
     """Why: these modes are outside the validated CUDA DeepEP M2N scope.
     MegaMoE and the specialized decode run vLLM's experts past the remote
-    ones, and bounded replay sends fewer tokens to the later layers. Of the
-    speculators, only the target checkpoint's own DSpark drafter runs on
-    Attention alone; vLLM gives a draft from another model or revision the same
-    architecture name, and with a revision on the target only it loads the
-    draft from the default one. Adaptive verification profiles the target
-    without the FFN's control data."""
+    ones. Of the speculators, only the target checkpoint's own DSpark drafter
+    runs on Attention alone; vLLM gives a draft from another model or revision
+    the same architecture name, and with a revision on the target only it
+    loads the draft from the default one. Adaptive verification profiles the
+    target without the FFN's control data."""
     scope = _supported_scope()
     *parents, field = setting.split(".")
     target = scope
@@ -524,10 +625,9 @@ def test_unsupported_modes_fail_closed(
 
 
 def test_ffn_role_ignores_attention_only_settings(monkeypatch: pytest.MonkeyPatch):
-    """Why: the FFN service builds vLLM's config with bounded replay on and
-    no attention, so only Attention's settings can reject it."""
+    """Why: the FFN service builds vLLM's config with no attention and no
+    multimodal settings, so only Attention's settings can reject it."""
     scope = _supported_scope(is_attention=False)
-    scope.vllm.cache_config.swa_bounded_replay = True
     scope.vllm.model_config.multimodal_config = None
     monkeypatch.setattr(adapter, "current_platform", scope.platform)
 

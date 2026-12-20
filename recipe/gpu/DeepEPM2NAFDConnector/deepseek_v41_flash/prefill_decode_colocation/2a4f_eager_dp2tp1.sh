@@ -11,7 +11,7 @@ AFD_CONNECTOR=${AFD_CONNECTOR:-DeepEPM2NAFDConnector}
 LAYOUT=${LAYOUT:-2A4F}
 MODEL_PATH=${MODEL_PATH:-/path/model_weights/DeepSeek-V4.1-Flash}
 MODE=eager
-SERVE_ARGS=(--enable-ep-weight-filter --tokenizer-mode deepseek_v41 --language-model-only --no-swa-bounded-replay
+SERVE_ARGS=(--enable-ep-weight-filter --tokenizer-mode deepseek_v41 --language-model-only
             --no-enable-prefix-caching --max-num-seqs 64 --max-num-batched-tokens 4096 --max-model-len 4096)
 # FFN only: the MXFP4 routed experts and their SwiGLU clamp run on vLLM's
 # Marlin kernel. A --moe-backend in FFN_ARGS overrides it.
