@@ -17,7 +17,7 @@ Terms used below:
   while the other half's experts run on the FFN GPUs. On the V4.1 Attention only with a change that is not
   merged, branch [`feat/deepseek-v41-dbo`](https://github.com/ms-llmd/afd-plugin/tree/feat/deepseek-v41-dbo) (built on the replay branch).
 
-Every measured cell of the study, by experiment. Plain vLLM leads on the short traces once its sessions are pinned, in P/D, and in decode-only runs until its KV cache is full. AFD’s one clear lead is with long conversations at 256 sessions, where it finishes 36% more requests per second at the same output tokens/s. DBO on the AFD Attention adds at most 8% decode output. All runs: DeepSeek-V4.1-Flash on H100 80 GB with vLLM 0.34.0; every AgentX cell is one 15-minute window, with output tok/s summed over the deployment. AgentX: agentx-harness 1.0.14 on the dataset semianalysisai/cc-traces-weka-062126 (revision 23f152f6); AFD runs use the plugin's CUDA DeepSeek-V4.1 adapter (vllm-project/afd-plugin#758).
+Every measured cell of the study, by experiment, except run kv1 (long conversations on 8 H100), which has no AFD cell to compare with. Plain vLLM leads on the short traces once its sessions are pinned, in P/D, and in decode-only runs until its KV cache is full. AFD’s one clear lead is with long conversations at 256 sessions, where it finishes 36% more requests per second at the same output tokens/s. DBO on the AFD Attention adds at most 8% decode output. All runs: DeepSeek-V4.1-Flash on H100 80 GB with vLLM 0.34.0; every AgentX cell is one 15-minute window, with output tok/s summed over the deployment. AgentX: agentx-harness 1.0.14 on the dataset semianalysisai/cc-traces-weka-062126 (revision 23f152f6); AFD runs use the plugin's CUDA DeepSeek-V4.1 adapter (vllm-project/afd-plugin#758).
 
 ## Long conversations, 6 H100, sessions pinned
 
@@ -33,15 +33,6 @@ AFD’s one clear lead is here: with the CPU KV cache on both sides, AFD 2A4F an
 | AFD 2A4F | 128 | 1,521 | 2.21 | 2.7 / 14 | 86 | 143 | 35% | kv2 |  |
 | Plain DP6 + CPU cache | 256 | 1,544 | 1.97 | 84 / 171 | 67 | 113 | 94% | kv5 | most requests wait for a free slot; 1 failed request (client side) |
 | AFD 2A4F + CPU cache | 256 | 1,575 | 2.67 | 7.4 / 43 | 148 | 280 | 79% | kv5 | 256 sequences per Attention rank |
-
-## Long conversations, 8 H100, sessions pinned
-
-Plain DP8 holds 208 sessions and collapses at 416. Run kv1 (2026-12-18): the same traces as above; plain DP8 with 512 sequences and CUDA graphs up to 256, settings that shrink its KV pool. AFD 4A4F (without bounded replay) at 416 sessions was past its own pool too and did not reach its window before the pod’s deadline; AFD at 208 did not run.
-
-| Setup | Sessions | Output tok/s | Requests/s | TTFT mean / P95 (s) | ITL mean (ms) | Requests running, mean | GPU KV pool in use, mean | Run | Note |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
-| Plain DP8 | 208 | 1,203 | 1.99 | 7.8 / 57 | 171 | 229 | 63% | kv1 |  |
-| Plain DP8 | 416 | 110 | 0.28 | 361 / 789 | 451 | 118 | 43% | kv1 | prefix-cache hits fall to 10% |
 
 ## Short traces, 6 H100, sessions pinned
 
