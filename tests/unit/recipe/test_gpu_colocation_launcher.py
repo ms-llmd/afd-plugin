@@ -44,6 +44,9 @@ DSV4_FLASH_RECIPES = launcher_recipes(
     f"DeepEPM2NAFDConnector/deepseek_v4_flash/{STAGE}/*.sh"
 )
 SERVICE_RECIPES = BF16_M2N_RECIPES + DSV4_FLASH_RECIPES
+DSV41_DBO_RECIPES = launcher_recipes(
+    f"DeepEPM2NAFDConnector/deepseek_v41_flash/{STAGE}/*_dbo_*.sh"
+)
 WORKER_RECIPES = launcher_recipes(
     f"DeepEPM2NAFDConnector/qwen3_235b_a22b_fp8/{STAGE}/*.sh",
     f"P2pNcclAFDConnector/*/{STAGE}/*.sh",
@@ -67,6 +70,7 @@ def test_recipe_sets_are_found() -> None:
     assert P2P_QWEN3 in WORKER_RECIPES and len(WORKER_RECIPES) >= 14
     assert len(GEMMA4_RECIPES) == 2
     assert len(DSV4_FLASH_RECIPES) == 2
+    assert len(DSV41_DBO_RECIPES) == 2
 
 
 @pytest.mark.parametrize("recipe", SERVICE_RECIPES, ids=recipe_id)
@@ -87,6 +91,24 @@ def test_m2n_recipes_start_the_ffn_service(recipe: Path) -> None:
     # Both roles get the recipe's mode and DBO flags.
     for flag in ("--enforce-eager", "FULL_DECODE_ONLY", "--enable-dbo"):
         assert (flag in ffn) == (flag in attention)
+
+
+@pytest.mark.parametrize("recipe", DSV41_DBO_RECIPES, ids=recipe_id)
+def test_deepseek_v41_dbo_recipes_split_only_decode_steps(recipe: Path) -> None:
+    """Both roles run DBO, and Attention splits decode steps of two tokens or
+    more while every step with a longer prefill runs as one batch.
+
+    Why: the connector's lanes must match on both roles, and AFD's V4.1
+    Attention refuses a prefill threshold within its batch budget.
+    """
+    pod = {log: shlex.split(command) for log, command in commands(recipe).items()}
+    attention = pod["attn.log"]
+
+    assert all("--enable-dbo" in args for args in pod.values())
+    assert attention[attention.index("--dbo-decode-token-threshold") + 1] == "2"
+    assert int(attention[attention.index("--dbo-prefill-token-threshold") + 1]) > int(
+        attention[attention.index("--max-num-batched-tokens") + 1]
+    )
 
 
 @pytest.mark.parametrize("recipe", SERVICE_RECIPES, ids=recipe_id)

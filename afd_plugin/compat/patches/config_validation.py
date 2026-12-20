@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from contextlib import ExitStack
+from copy import copy
 from typing import TYPE_CHECKING, Any
 
 import vllm.config.vllm as config_module
@@ -24,6 +25,7 @@ from afd_plugin.compat.vllm import (
 from afd_plugin.config import parse_optional_afd_config
 from afd_plugin.validation import (
     afd_worker_qualname_for_platform_default,
+    is_v41_deepep_m2n,
     is_v41_mega_attention,
 )
 
@@ -128,6 +130,8 @@ def create_engine_config(
 # Install Ascend patches before fresh child-process validation, even in eager mode.
 # V4.1 Mega Attention validates Engram against a single-batch config. For eager
 # text-only DBO it filters the native PCP and multimodal DBO rejection reasons.
+# CUDA V4.1 over DeepEP M2N (both roles) validates Engram against a single-batch
+# config and, text only, filters the native multimodal DBO rejection reason.
 # Expansion exception: upstream VllmConfig.__post_init__ is a large validation
 # pipeline; delegate to it with the overrides scoped to this validation call.
 # Removal plan: remove the backend bypass when vLLM accepts connector-owned
@@ -144,6 +148,12 @@ def __post_init__(self):
 
     # ### PATCH START: V4.1 Mega Engram and text-only DBO revalidation
     with ExitStack() as stack:
+        if (
+            not is_afd_npu
+            and self.parallel_config.use_ubatching
+            and is_v41_deepep_m2n(self, parse_optional_afd_config(self))
+        ):
+            _use_v41_cuda_dbo_validation(self, stack)
         if (
             is_afd_npu
             and self.parallel_config.use_ubatching
@@ -217,6 +227,43 @@ def _validate_backend(self, is_afd_npu):
             del self._afd_all2all_validation
     # ### PATCH END: AFD repeated ubatching backend validation
     return result
+
+
+def _use_v41_cuda_dbo_validation(config: VllmConfig, stack: ExitStack) -> None:
+    """Validate CUDA DeepSeek-V4.1 DBO over DeepEP M2N as AFD runs it.
+
+    vLLM rejects V4.1 Engram under microbatching, and DBO for any model with a
+    multimodal config, which V4.1's always has. AFD gives each microbatch its
+    own Engram state and serves text only, so for this validation call Engram
+    resolves against a single-batch copy of the config, and a text-only model
+    (``--language-model-only``) drops the multimodal rejection. The AFD V4.1
+    model checks the rest of its DBO scope where it is built.
+    """
+
+    def resolve_engram() -> None:
+        child = copy(config)
+        child.parallel_config = copy(config.parallel_config)
+        child.parallel_config.enable_dbo = False
+        child.parallel_config.ubatch_size = 0
+        type(config)._resolve_and_verify_engram_config(child)
+        config.engram_config = child.engram_config
+
+    config._resolve_and_verify_engram_config = resolve_engram
+    stack.callback(delattr, config, "_resolve_and_verify_engram_config")
+    multimodal_config = config.model_config.multimodal_config
+    if multimodal_config is not None and not multimodal_config.language_model_only:
+        return
+    native_dbo_checks = config._get_dbo_unsupported_features
+
+    def get_dbo_unsupported_features() -> list[str]:
+        return [
+            reason
+            for reason in native_dbo_checks()
+            if reason != "dual batch overlap with multimodal models"
+        ]
+
+    config._get_dbo_unsupported_features = get_dbo_unsupported_features
+    stack.callback(delattr, config, "_get_dbo_unsupported_features")
 
 
 def _apply_afd_npu_config_patches(config: EngineArgs | VllmConfig) -> bool:

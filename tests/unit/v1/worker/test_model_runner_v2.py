@@ -45,9 +45,11 @@ from tests.unit.fakes.ubatching import (  # noqa: E402
     TEST_COMPUTE_SMS,
     TEST_PHYSICAL_SMS,
     AttentionMetadataState,
+    MicrobatchMetadataState,
     NPUAttentionMetadataState,
     PreparedNPUUBatchRunner,
     PreparedUBatchRunner,
+    run_as_microbatch,
 )
 from tests.unit.fakes.vllm_config import (  # noqa: E402
     mrv2_vllm_config,
@@ -1789,6 +1791,133 @@ def test_npu_v4_keeps_native_preparation_and_stage_inputs(stage_input_runner):
         {"platform_stage": 0},
         {"platform_stage": 1},
     ]
+
+
+# A split decode step of four one-token requests, two per microbatch, and the
+# lookback rows vLLM gathers for the batch's request slots (two per request).
+V41_DECODE_REQUESTS = 4
+V41_LOOKBACK = torch.arange(16).reshape(8, 2)
+
+
+@pytest.fixture
+def v41_stage_runner():
+    """A CUDA DeepSeek-V4.1 Attention runner over vLLM's microbatch slicing,
+    and a split decode step's batch and slots."""
+    runner = _runner_for_metadata([])
+    runner.vllm_config.model_config.hf_config.model_type = "deepseek_v41"
+    runner.device = SimpleNamespace(type="cuda")
+    runner.kv_cache_config = SimpleNamespace(
+        kv_cache_groups=[SimpleNamespace(layer_names=["kv0"])]
+    )
+    runner.model_state = MicrobatchMetadataState()
+    runner.ubatch_runner = PreparedUBatchRunner(
+        runner.model_state, runner.kv_cache_config
+    )
+    input_buffers = InputBuffers(8, 8, torch.device("cpu"))
+    batch = InputBatch.make_dummy(
+        V41_DECODE_REQUESTS, V41_DECODE_REQUESTS, input_buffers
+    )
+    slots = torch.arange(V41_DECODE_REQUESTS).reshape(1, V41_DECODE_REQUESTS)
+    return runner, batch, slots
+
+
+def _schedule_sizes(prepared):
+    return [
+        context.attn_metadata["kv0"].decode.schedule_metadata.shape[0]
+        for context in prepared.forward_contexts
+    ]
+
+
+def _microbatch_lookback(runner, prepared, batch) -> dict:
+    """The lookback rows each microbatch's model call receives."""
+    rows = {}
+    for stage in range(len(prepared.slices)):
+        runner.ubatch_runner.stage = stage
+        finish = runner.ubatch_runner.begin_capturable_run(
+            lambda **kwargs: kwargs["lookback_token_ids"],
+            {"positions": batch.positions, "lookback_token_ids": V41_LOOKBACK},
+            prepared,
+        )
+        rows[stage] = run_as_microbatch(stage, finish)
+    return rows
+
+
+def test_v41_microbatches_lease_the_indexer_budget_and_prepare_apart(
+    v41_stage_runner,
+):
+    """Under the V4.1 preparation each microbatch's indexer plan uses the SMs
+    DBO leaves to compute, and the model state prepares the step's calls as
+    microbatches; outside it, both are vLLM's again.
+
+    Why: vLLM's indexer builders plan DeepGEMM's paged MQA logits for every
+    physical SM while DBO runs DeepGEMM on fewer (vllm#60732), and V4.1's
+    model state keeps a microbatch's replay starts apart only for calls it
+    knows to be microbatches.
+    """
+    runner, batch, slots = v41_stage_runner
+    with v2_runner_module._use_afd_ubatch_preparation(runner):
+        prepared = runner.ubatch_runner.prepare(
+            batch, (), slots, _batch_desc(CUDAGraphMode.NONE)
+        )
+    native = runner.ubatch_runner.prepare(
+        batch, (), slots, _batch_desc(CUDAGraphMode.NONE)
+    )
+
+    assert _schedule_sizes(prepared) == [TEST_COMPUTE_SMS + 1] * 2
+    assert _schedule_sizes(native) == [TEST_PHYSICAL_SMS + 1] * 2
+    assert runner.model_state.prepared_as_microbatch == [True, True, False, False]
+
+
+def test_v41_microbatches_read_lookback_rows_from_their_first_request(
+    v41_stage_runner,
+):
+    """Each microbatch's model call gets the batch's lookback rows from its
+    first request on; outside the V4.1 preparation, vLLM's unsliced rows.
+
+    Why: vLLM hands both microbatches the whole batch's lookback token ids,
+    one row per request, while each microbatch's Engram hash numbers its
+    requests from 0: the second microbatch would hash its n-grams from the
+    first one's history.
+    """
+    runner, batch, slots = v41_stage_runner
+    with v2_runner_module._use_afd_ubatch_preparation(runner):
+        prepared = runner.ubatch_runner.prepare(
+            batch, (), slots, _batch_desc(CUDAGraphMode.NONE)
+        )
+        rows = _microbatch_lookback(runner, prepared, batch)
+    native = _microbatch_lookback(runner, prepared, batch)
+
+    first_requests = [s.request_slice.start for s in prepared.slices]
+    assert first_requests == [0, V41_DECODE_REQUESTS // 2]
+    for stage, first_request in enumerate(first_requests):
+        assert torch.equal(rows[stage], V41_LOOKBACK[first_request:])
+        assert torch.equal(native[stage], V41_LOOKBACK)
+
+
+def test_v41_preparation_failure_restores_the_budget_and_the_state(
+    v41_stage_runner,
+):
+    """A microbatch preparation that fails returns the indexer budget and
+    leaves the model state preparing whole batches.
+
+    Why: a failed step must not leave later steps planning for fewer SMs or
+    preparing whole batches as microbatches.
+    """
+    runner, batch, slots = v41_stage_runner
+    runner.model_state.prepare_error = ValueError("step failed")
+    with (
+        pytest.raises(ValueError, match="step failed"),
+        v2_runner_module._use_afd_ubatch_preparation(runner),
+    ):
+        runner.ubatch_runner.prepare(batch, (), slots, _batch_desc(CUDAGraphMode.NONE))
+    runner.model_state.prepare_error = None
+
+    native = runner.ubatch_runner.prepare(
+        batch, (), slots, _batch_desc(CUDAGraphMode.NONE)
+    )
+
+    assert _schedule_sizes(native) == [TEST_PHYSICAL_SMS + 1] * 2
+    assert runner.model_state.prepared_as_microbatch[-2:] == [False, False]
 
 
 @pytest.mark.parametrize(

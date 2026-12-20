@@ -114,16 +114,20 @@ def _use_afd_ubatch_preparation(
         yield
         return
     model_preparation: AbstractContextManager[None] = nullcontext()
-    if (
-        runner.vllm_config.model_config.hf_config.model_type == "deepseek_v4"
-        and runner.device.type == "cuda"
-    ):
+    model_type = runner.vllm_config.model_config.hf_config.model_type
+    if model_type == "deepseek_v4" and runner.device.type == "cuda":
         # Load the CUDA compatibility patches after the shared NPU boundary.
         from afd_plugin.compat.patches.gpu_deepseek_v4_dbo import (
             _use_v4_ubatch_preparation,
         )
 
         model_preparation = _use_v4_ubatch_preparation(runner)
+    elif model_type == "deepseek_v41" and runner.device.type == "cuda":
+        from afd_plugin.compat.patches.gpu_deepseek_v41_dbo import (
+            use_v41_ubatch_preparation,
+        )
+
+        model_preparation = use_v41_ubatch_preparation(runner)
     with model_preparation:
         state = vars(ubatch_runner)
         had_override = "prepare" in state

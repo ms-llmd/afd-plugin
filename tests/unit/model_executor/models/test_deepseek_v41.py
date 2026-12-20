@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
@@ -14,6 +15,7 @@ pytest.importorskip("vllm")
 from torch import nn  # noqa: E402
 from vllm.config import (  # noqa: E402
     CUDAGraphMode,
+    EngramConfig,
     MultiModalConfig,
     set_current_vllm_config,
 )
@@ -30,17 +32,31 @@ from vllm.model_executor.layers.fused_moe.activation import (  # noqa: E402
 from vllm.models.deepseek_v41.decoder_replay_layers import (  # noqa: E402
     ReplayBatch,
 )
+from vllm.models.deepseek_v41.nvidia.flashmla import (  # noqa: E402
+    DeepseekV4FlashMLAAttention,
+)
+from vllm.models.deepseek_v41.nvidia.model_state import (  # noqa: E402
+    DeepseekV41ModelState,
+)
 from vllm.models.deepseek_v41.quant_config import DeepseekV4FP8Config  # noqa: E402
 from vllm.transformers_utils.configs.deepseek_v41 import (  # noqa: E402
     DeepseekV41Config,
 )
 
+from afd_plugin.compat.patches.gpu_deepseek_v41_dbo import (  # noqa: E402
+    AFDDeepseekV41ModelState,
+)
 from afd_plugin.config import DEEPEP_M2N_CONNECTOR  # noqa: E402
 from afd_plugin.connectors import AFDForwardContextMetadata  # noqa: E402
 from afd_plugin.model_executor.ffn import remote  # noqa: E402
 from afd_plugin.model_executor.models import deepseek_v41 as adapter  # noqa: E402
 from tests.unit.fakes.connector import ProxyConnector  # noqa: E402
 from tests.unit.fakes.platform import use_cpu_moe_factory  # noqa: E402
+from tests.unit.fakes.ubatching import (  # noqa: E402
+    MicrobatchTurns,
+    run_as_microbatch,
+    run_microbatch_threads,
+)
 from tests.unit.fakes.vllm_config import (  # noqa: E402
     attention_moe_vllm_config,
     v41_speculative_config,
@@ -61,6 +77,50 @@ REPLAY_START_LAYER = 20
 # One value per row of a prefill step's batch, and the rows of its replay batch.
 STEP_ROWS = (1.0, 2.0, 3.0, 4.0, 5.0, 6.0)
 REPLAY_ROWS = (1, 4, 5)
+MAX_MODEL_LEN = 4096
+# vLLM's real V4.1 sparse-MLA attention and Engram at a toy width, over six
+# layers: layers 1 and 3 are KV and index sources (layer 1 also the candidate
+# source), the compressed layers 1 to 4 read the latest source's top-k
+# indices, layer 3's indexer reads the candidate blocks, and layer 2 holds an
+# Engram table.
+STEP_BUFFER_LAYERS = 6
+STEP_BUFFER_FIELDS = {
+    "num_attention_heads": 64,
+    "q_lora_rank": 64,
+    "o_lora_rank": 32,
+    "head_dim": 512,
+    "qk_rope_head_dim": 64,
+    "o_groups": 8,
+    "compress_ratios": [0, 2, 2, 1, 1, 0],
+    "kv_source_layer_ids": [1, 3],
+    "index_source_layer_ids": [1, 3],
+    "candidate_source_layer_id": 1,
+    "candidate_topk_blocks": 2,
+    "candidate_block_size": 4,
+    "index_n_heads": 4,
+    "index_head_dim": 128,
+    "max_position_embeddings": MAX_MODEL_LEN,
+    "rope_theta": 10000.0,
+    "compress_rope_theta": 10000.0,
+    "rope_parameters": {"rope_type": "default", "rope_theta": 10000.0},
+    "engram_layer_ids": [2],
+    # Two n-gram sizes of two hash heads, whose prime buckets (11, 13, 17, 19)
+    # fit the table.
+    "engram_max_ngram_size": 3,
+    "engram_n_heads": 2,
+    "engram_head_dim": 8,
+    "engram_vocab_size": 8,
+    "engram_num_embeddings": [64],
+    "engram_compressed_vocab_size": 8,
+    "engram_pad_token_id": 0,
+}
+ENGRAM_LAYER = 2
+# The batch budget of the validation scopes below.
+SCOPE_BATCHED_TOKENS = 4096
+# A decode step of four requests, two per microbatch: the values the layers
+# write into the step buffers, and the Engram hash ids of each row.
+DECODE_ROWS = torch.tensor([[100], [200], [300], [400]], dtype=torch.int32)
+MICROBATCH_ROWS = (slice(0, 2), slice(2, 4))
 # The checkpoint's quantization_config: MXFP8 linear layers, MXFP4 experts.
 MXFP4_QUANTIZATION = {
     "quant_method": "fp8",
@@ -150,7 +210,7 @@ CHECKPOINT_PATTERNS: dict[str | None, tuple[str, ...]] = {
 }
 
 
-def _config(num_layers: int = NUM_LAYERS) -> DeepseekV41Config:
+def _config(num_layers: int = NUM_LAYERS, **text_fields) -> DeepseekV41Config:
     return DeepseekV41Config(
         text_config={
             "vocab_size": VOCAB_SIZE,
@@ -178,14 +238,15 @@ def _config(num_layers: int = NUM_LAYERS) -> DeepseekV41Config:
             # vLLM's own Attention modules, which the adapter leaves alone.
             "engram_layer_ids": [],
             "candidate_source_layer_id": -1,
+            **text_fields,
         },
         # A vision tower makes vLLM build the gate's bias_vl, as in the checkpoint.
         vision_config={"num_hidden_layers": 1},
     )
 
 
-def _m2n_config(role: str, *, num_layers: int = NUM_LAYERS):
-    config_text = _config(num_layers)
+def _m2n_config(role: str, *, num_layers: int = NUM_LAYERS, **text_fields):
+    config_text = _config(num_layers, **text_fields)
     multimodal_config = MultiModalConfig(
         language_model_only=True, limit_per_prompt={"image": 0}
     )
@@ -197,10 +258,22 @@ def _m2n_config(role: str, *, num_layers: int = NUM_LAYERS):
         head_dtype=torch.float32,
         multimodal_config=multimodal_config,
         get_multimodal_config=lambda: multimodal_config,
+        max_model_len=MAX_MODEL_LEN,
     )
     config.additional_config["afd"]["role"] = role
     config.cache_config.swa_bounded_replay = False
     config.kernel_config.enable_jit_warmup = False
+    # Sizes vLLM's real V4.1 indexer workspace; the stand-ins ignore it.
+    config.attention_config.sparse_mla_prefill_workspace_factor = 1
+    return config
+
+
+def _with_dbo(config):
+    """``--enable-dbo``, splitting decode steps only."""
+    config.parallel_config.enable_dbo = True
+    config.parallel_config.dbo_prefill_token_threshold = (
+        config.scheduler_config.max_num_batched_tokens + 1
+    )
     return config
 
 
@@ -318,21 +391,27 @@ def test_attention_builds_vllm_v41_with_weightless_remote_experts(cpu_m2n):
     assert adapter.v4_native.FusedMoEFactory is fused_moe.FusedMoEFactory
 
 
+@pytest.mark.parametrize("dbo", [False, True], ids=["no-dbo", "dbo"])
 def test_replay_layers_send_their_rows_in_the_steps_transaction(
-    cpu_m2n, monkeypatch: pytest.MonkeyPatch
+    cpu_m2n, monkeypatch: pytest.MonkeyPatch, dbo
 ):
     """With SWA bounded replay on, the layers vLLM runs on a prefill step's
-    replay batch send only that batch's rows, through the step's connector.
+    replay batch send only that batch's rows, through the step's connector,
+    with or without DBO.
 
     Why: vLLM runs those layers under the replay batch's own forward context,
     which it creates without AFD metadata; the remote experts read the
     connector from the current context, so without the step's metadata there
-    the upper layers of every prefill step could not reach the FFN.
+    the upper layers of every prefill step could not reach the FFN. Under DBO
+    vLLM builds no replay layers; AFD DBO splits only decode steps, so a
+    prefill step runs as one batch and keeps them.
     """
     monkeypatch.setattr(
         adapter.native, "_select_dsv4_attn_cls", lambda _: _ReplayAttention
     )
     config = _m2n_config("attention")
+    if dbo:
+        _with_dbo(config)
     config.cache_config.swa_bounded_replay = True
     model = _build(adapter.AFDDeepseekV41ForCausalLM, config)
     replay_layers = model.decoder_replay_layers
@@ -375,6 +454,160 @@ def test_replay_layers_send_their_rows_in_the_steps_transaction(
     expected = torch.zeros_like(hidden_states)
     expected[replay_rows] = hidden_states[replay_rows] * 0.25
     assert torch.equal(output, expected)
+
+
+def test_dbo_microbatch_refuses_a_replay_batch(
+    cpu_m2n, monkeypatch: pytest.MonkeyPatch
+):
+    """Under DBO, the replay layers called from a microbatch thread with a
+    replay batch set fail loudly instead of replaying it.
+
+    Why: a replay batch is prepared for a step that runs as one batch; inside
+    a microbatch it holds another batch's rows, so replaying it would run the
+    upper layers on the wrong tokens.
+    """
+    monkeypatch.setattr(
+        adapter.native, "_select_dsv4_attn_cls", lambda _: _ReplayAttention
+    )
+    config = _with_dbo(_m2n_config("attention"))
+    config.cache_config.swa_bounded_replay = True
+    replay_layers = _build(
+        adapter.AFDDeepseekV41ForCausalLM, config
+    ).decoder_replay_layers
+    replay_layers.replay_batch = ReplayBatch(
+        torch.tensor(REPLAY_ROWS), _step_context(len(REPLAY_ROWS))
+    )
+    hidden_states = torch.zeros(len(STEP_ROWS), HIDDEN_SIZE)
+
+    with pytest.raises(RuntimeError, match="inside a DBO microbatch"):
+        run_as_microbatch(0, partial(replay_layers, hidden_states))
+
+
+@pytest.mark.parametrize("dbo", [False, True], ids=["no-dbo", "dbo"])
+def test_attention_picks_the_model_state_for_its_microbatching(cpu_m2n, dbo):
+    """Without DBO, Attention runs vLLM's V4.1 model state; under DBO, AFD's
+    subclass, which prepares each microbatch of a split step apart.
+
+    Why: without DBO nothing may change; under DBO vLLM's state would upload
+    both microbatches' replay starts into one buffer and prepare a replay
+    batch the microbatch threads share.
+    """
+    config = _m2n_config("attention")
+    if dbo:
+        _with_dbo(config)
+
+    model = _build(adapter.AFDDeepseekV41ForCausalLM, config)
+
+    expected = AFDDeepseekV41ModelState if dbo else DeepseekV41ModelState
+    assert model.get_model_state_cls() is expected
+
+
+@pytest.fixture
+def step_state_model(cpu_m2n, monkeypatch: pytest.MonkeyPatch) -> nn.Module:
+    """vLLM's V4.1 text model with its real sparse-MLA attention, indexers and
+    an Engram layer, built on CPU as a DBO Attention rank."""
+    monkeypatch.setattr(
+        adapter.native, "_select_dsv4_attn_cls", lambda _: DeepseekV4FlashMLAAttention
+    )
+    # The n-gram hash loads the checkpoint's tokenizer; the step below passes
+    # hash ids directly.
+    monkeypatch.setattr(
+        adapter.native, "NgramHashState", lambda *_: SimpleNamespace(lookback_depth=2)
+    )
+    # The Engram table reads the GPU's SM count.
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _: SimpleNamespace(multi_processor_count=8),
+    )
+    config = _with_dbo(
+        _m2n_config("attention", num_layers=STEP_BUFFER_LAYERS, **STEP_BUFFER_FIELDS)
+    )
+    config.engram_config = EngramConfig(cpu_offload=False)
+    model = _build(adapter.AFDDeepseekV41ForCausalLM, config).language_model.model
+    # The table lookup is a GPU kernel: stage each row's hash ids instead.
+    monkeypatch.setattr(
+        model.layers[ENGRAM_LAYER].engram.embed_tokens,
+        "lookup",
+        lambda hash_ids, rows: rows.copy_(hash_ids[:, :, None].expand_as(rows)),
+    )
+    return model
+
+
+def _decode_step(model: nn.Module, rows, dbo_yield) -> list:
+    """One decode step of ``rows`` (one per request) through the holders of
+    vLLM's step state, in vLLM's order, and what the layers read.
+
+    As ``DeepseekV4Model.forward`` does, the Engram layer stages its rows
+    before layer 0. Then, as each layer's Engram and attention would, the
+    Engram layer reads its staged rows; an index source's indexer op writes
+    its top-k indices, and the candidate source its candidate blocks; an
+    indexer that uses candidates reads them; a compressed layer's attention
+    reads the latest top-k indices. The routed experts' DBO yield ends every
+    layer.
+    """
+    num_tokens = rows.shape[0]
+    engram = model.layers[ENGRAM_LAYER].engram
+    hash_ids = rows.expand(-1, engram.embed_tokens.n_hash_cols)
+    engram.prepare_embeddings(hash_ids)
+    reads = []
+    for layer_idx, layer in enumerate(model.layers):
+        if layer.engram is not None:
+            reads.append(layer.engram.embed(hash_ids).clone())
+        attn = layer.attn
+        if attn.indexer is not None:
+            indexer_op = attn.indexer.indexer_op
+            if indexer_op.candidate_write:
+                indexer_op.candidate_blocks[:num_tokens] = rows + layer_idx
+            elif indexer_op.candidate_blocks is not None:
+                reads.append(indexer_op.candidate_blocks[:num_tokens].clone())
+            indexer_op.topk_indices_buffer[:num_tokens] = rows + layer_idx
+        if attn.compress_ratio > 0:
+            reads.append(attn.topk_indices_buffer[:num_tokens].clone())
+        dbo_yield()
+    return reads
+
+
+def _same_reads(reads: list, expected: list) -> bool:
+    return len(reads) == len(expected) and all(
+        torch.equal(read, value) for read, value in zip(reads, expected, strict=True)
+    )
+
+
+def test_dbo_microbatches_keep_their_own_step_state(step_state_model):
+    """Two microbatches of a decode step, handing over at the routed experts'
+    yield after every layer, read the same Engram rows, top-k indices and
+    candidate blocks as each microbatch run alone, and as the same rows run
+    as one batch.
+
+    Why: vLLM's V4.1 stages the Engram rows before layer 0, and its index and
+    candidate sources write buffers that later layers read; with one copy,
+    the second microbatch's writes replace the first's before its later
+    layers read them, and its attention silently reads another request's
+    sparse indices.
+    """
+    model = step_state_model
+    whole = _decode_step(model, DECODE_ROWS, lambda: None)
+    alone = {
+        ubatch_id: run_as_microbatch(
+            ubatch_id,
+            partial(_decode_step, model, DECODE_ROWS[rows], lambda: None),
+        )
+        for ubatch_id, rows in enumerate(MICROBATCH_ROWS)
+    }
+    turns = MicrobatchTurns()
+
+    interleaved = run_microbatch_threads(
+        lambda i: _decode_step(
+            model, DECODE_ROWS[MICROBATCH_ROWS[i]], turns.yield_from_this_thread
+        ),
+        turns,
+    )
+
+    for ubatch_id, rows in enumerate(MICROBATCH_ROWS):
+        assert _same_reads(interleaved[ubatch_id], alone[ubatch_id])
+        assert _same_reads(interleaved[ubatch_id], [read[rows] for read in whole])
 
 
 def test_attention_loads_every_checkpoint_tensor_but_the_experts(cpu_m2n):
@@ -524,7 +757,15 @@ def _supported_scope(*, is_attention: bool = True) -> SimpleNamespace:
         ),
         vllm=SimpleNamespace(
             kernel_config=SimpleNamespace(moe_backend="auto"),
-            parallel_config=SimpleNamespace(enable_dbo=False, use_ubatching=False),
+            parallel_config=SimpleNamespace(
+                enable_dbo=False,
+                use_ubatching=False,
+                data_parallel_size=2,
+                dbo_prefill_token_threshold=SCOPE_BATCHED_TOKENS + 1,
+            ),
+            scheduler_config=SimpleNamespace(
+                max_num_batched_tokens=SCOPE_BATCHED_TOKENS
+            ),
             speculative_config=None,
             lora_config=None,
             additional_config={},
@@ -535,14 +776,21 @@ def _supported_scope(*, is_attention: bool = True) -> SimpleNamespace:
     )
 
 
+def _set_setting(scope: SimpleNamespace, setting: str, value) -> None:
+    """Set one dotted ``setting`` of a ``_supported_scope``."""
+    *parents, field = setting.split(".")
+    target = scope
+    for parent in parents:
+        target = getattr(target, parent)
+    setattr(target, field, value)
+
+
 @pytest.mark.parametrize(
     ("setting", "value", "message"),
     [
         ("platform.is_cuda", lambda: False, "requires CUDA"),
         ("afd.connector", "P2pNcclAFDConnector", "requires DeepEPM2NAFDConnector"),
         ("vllm.kernel_config.moe_backend", "deep_gemm_mega_moe", "MegaMoE"),
-        ("vllm.parallel_config.enable_dbo", True, "DBO"),
-        ("vllm.parallel_config.use_ubatching", True, "microbatching"),
         (
             "vllm.speculative_config",
             v41_speculative_config(method="mtp"),
@@ -589,8 +837,6 @@ def _supported_scope(*, is_attention: bool = True) -> SimpleNamespace:
         "not-cuda",
         "p2p",
         "megamoe",
-        "dbo",
-        "ubatching",
         "other-speculator",
         "other-drafter",
         "other-checkpoint",
@@ -613,15 +859,69 @@ def test_unsupported_modes_fail_closed(
     loads the draft from the default one. Adaptive verification profiles the
     target without the FFN's control data."""
     scope = _supported_scope()
-    *parents, field = setting.split(".")
-    target = scope
-    for parent in parents:
-        target = getattr(target, parent)
-    setattr(target, field, value)
+    _set_setting(scope, setting, value)
     monkeypatch.setattr(adapter, "current_platform", scope.platform)
 
     with pytest.raises(RuntimeError, match=message):
         adapter._validate_supported_config(scope.vllm, scope.afd)
+
+
+@pytest.mark.parametrize(
+    ("is_attention", "setting", "value", "message"),
+    [
+        (True, None, None, None),
+        (False, "vllm.parallel_config.data_parallel_size", 4, None),
+        (True, "vllm.parallel_config.enable_dbo", False, "pass --enable-dbo"),
+        (False, "vllm.parallel_config.enable_dbo", False, "pass --enable-dbo"),
+        (
+            True,
+            "vllm.parallel_config.dbo_prefill_token_threshold",
+            SCOPE_BATCHED_TOKENS,
+            "splits only decode steps",
+        ),
+        (
+            True,
+            "vllm.speculative_config",
+            v41_speculative_config(),
+            "DBO does not support speculative decoding",
+        ),
+        (True, "vllm.parallel_config.data_parallel_size", 4, "DP 2 or less"),
+    ],
+    ids=[
+        "attention",
+        "ffn-dp4",
+        "ubatching-without-dbo",
+        "ffn-ubatching-without-dbo",
+        "splits-prefill",
+        "dspark",
+        "attention-dp4",
+    ],
+)
+def test_dbo_scope(
+    monkeypatch: pytest.MonkeyPatch, is_attention, setting, value, message
+):
+    """DBO runs only with --enable-dbo, at Attention DP 1 or 2, without
+    speculative decoding, and splits only decode steps; the FFN role follows
+    Attention's split at any DP size.
+
+    Why: vLLM's workspace manager has a slot per microbatch only with
+    --enable-dbo; DSpark drafts from hidden states both microbatches write; a
+    split prefill would hash its second microbatch's first Engram n-grams
+    from the wrong history and lose bounded replay; larger Attention DP sizes
+    are outside the measured scope.
+    """
+    scope = _supported_scope(is_attention=is_attention)
+    _set_setting(scope, "vllm.parallel_config.enable_dbo", True)
+    _set_setting(scope, "vllm.parallel_config.use_ubatching", True)
+    if setting is not None:
+        _set_setting(scope, setting, value)
+    monkeypatch.setattr(adapter, "current_platform", scope.platform)
+
+    if message is None:
+        adapter._validate_supported_config(scope.vllm, scope.afd)
+    else:
+        with pytest.raises(RuntimeError, match=message):
+            adapter._validate_supported_config(scope.vllm, scope.afd)
 
 
 def test_ffn_role_ignores_attention_only_settings(monkeypatch: pytest.MonkeyPatch):

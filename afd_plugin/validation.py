@@ -114,6 +114,21 @@ def is_v41_mega_attention(config: VllmConfig, afd: AFDConfig | None) -> bool:
     )
 
 
+def is_v41_deepep_m2n(config: VllmConfig, afd: AFDConfig | None) -> bool:
+    """Whether a role of a CUDA DeepSeek-V4.1 deployment over DeepEP M2N
+    (Attention or FFN) builds this config."""
+    if (
+        afd is None
+        or afd.connector not in DEEPEP_M2N_CONNECTORS
+        or config.model_config is None
+    ):
+        return False
+    return (
+        getattr(config.model_config.hf_text_config, "model_type", None)
+        == "deepseek_v41"
+    )
+
+
 def validate_no_pp_or_cp(vllm_config: VllmConfig) -> None:
     parallel = vllm_config.parallel_config
     if (

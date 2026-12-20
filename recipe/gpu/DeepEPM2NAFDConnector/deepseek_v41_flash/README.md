@@ -8,7 +8,9 @@ the model.
 ```text
 prefill_decode_colocation/
 ├── 2a4f_eager_dp2tp1.sh          # eager, FFN DP4/TP1, Attention DP2/TP1
+├── 2a4f_eager_dbo_dp2tp1.sh      # eager + DBO on decode steps
 ├── 2a4f_graph_dp2tp1.sh          # graph, FFN DP4/TP1, Attention DP2/TP1
+├── 2a4f_graph_dbo_dp2tp1.sh      # graph + DBO on decode steps
 └── 2a4f_graph_dspark_dp2tp1.sh   # graph + DSpark speculative decoding
 ```
 

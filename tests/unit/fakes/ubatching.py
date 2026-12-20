@@ -1,19 +1,27 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""CPU doubles for stage-input and indexer-plan ownership, not device execution."""
+"""CPU doubles for stage-input and indexer-plan ownership, not device execution,
+and microbatch threads that take turns at the DBO yield."""
 
+import threading
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import replace
 from types import SimpleNamespace
+from typing import TypeVar
 
 import torch
 from vllm.forward_context import ForwardContext
 from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerMetadataBuilder
+from vllm.v1.worker import ubatching
 from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
 from vllm.v1.worker.gpu.ubatch_utils import (
     UBatchState,
     create_ubatch_slices,
     slice_model_inputs,
 )
+
+T = TypeVar("T")
 
 TEST_PHYSICAL_SMS = 8
 TEST_COMPUTE_SMS = 6
@@ -60,6 +68,28 @@ class AttentionMetadataState:
             )
             metadata.update({layer: group_metadata for layer in group.layer_names})
         return metadata
+
+
+class MicrobatchMetadataState(AttentionMetadataState):
+    """``AttentionMetadataState`` with the AFD V4.1 model state's microbatch
+    scope; records, per ``prepare_attn`` call, whether it ran inside it."""
+
+    def __init__(self):
+        super().__init__()
+        self._preparing = False
+        self.prepared_as_microbatch: list[bool] = []
+
+    @contextmanager
+    def microbatch_preparation(self) -> Iterator[None]:
+        self._preparing = True
+        try:
+            yield
+        finally:
+            self._preparing = False
+
+    def prepare_attn(self, *args, **kwargs):
+        self.prepared_as_microbatch.append(self._preparing)
+        return super().prepare_attn(*args, **kwargs)
 
 
 class PreparedUBatchRunner:
@@ -216,3 +246,91 @@ class PreparedNPUUBatchRunner:
                 )
             )
         return UBatchState(slices, contexts)
+
+
+# Bounds every handoff; the threads never wait this long.
+MICROBATCH_HANDOFF_TIMEOUT_S = 30
+
+
+class MicrobatchTurns:
+    """Threads take turns as vLLM's microbatch threads do: one runs at a time
+    and hands over at AFD's DBO yield, in microbatch order."""
+
+    def __init__(self, ubatch_ids: tuple[int, ...] = (0, 1)) -> None:
+        self._condition = threading.Condition()
+        self._order = ubatch_ids
+        self._turn = ubatch_ids[0]
+        self._done = dict.fromkeys(ubatch_ids, False)
+
+    def wait_turn(self, ubatch_id: int) -> None:
+        with self._condition:
+            assert self._condition.wait_for(
+                lambda: self._turn == ubatch_id, MICROBATCH_HANDOFF_TIMEOUT_S
+            )
+
+    def _peer(self, ubatch_id: int) -> int:
+        return self._order[(self._order.index(ubatch_id) + 1) % len(self._order)]
+
+    def yield_to_peer(self, ubatch_id: int) -> None:
+        peer = self._peer(ubatch_id)
+        with self._condition:
+            if self._done[peer]:
+                return
+            self._turn = peer
+            self._condition.notify_all()
+            assert self._condition.wait_for(
+                lambda: self._turn == ubatch_id, MICROBATCH_HANDOFF_TIMEOUT_S
+            )
+
+    def yield_from_this_thread(self) -> None:
+        """The DBO yield of the calling microbatch thread."""
+        self.yield_to_peer(ubatching.dbo_current_ubatch_id())
+
+    def finish(self, ubatch_id: int) -> None:
+        with self._condition:
+            self._done[ubatch_id] = True
+            self._turn = self._peer(ubatch_id)
+            self._condition.notify_all()
+
+
+def run_microbatch_threads(
+    run_microbatch: Callable[[int], T],
+    turns: MicrobatchTurns,
+    ubatch_ids: tuple[int, ...] = (0, 1),
+) -> dict[int, T]:
+    """Run ``run_microbatch(ubatch_id)`` in one thread per microbatch,
+    registered as vLLM's ``UBatchContext`` registers them so that
+    ``dbo_current_ubatch_id()`` works, taking turns at ``turns``' yields.
+    Returns each microbatch's result; fails on the first microbatch error."""
+    results: dict[int, T] = {}
+    errors: dict[int, BaseException] = {}
+
+    def run(ubatch_id: int) -> None:
+        ubatching._THREAD_ID_TO_CONTEXT[threading.get_ident()] = ubatch_id
+        turns.wait_turn(ubatch_id)
+        try:
+            results[ubatch_id] = run_microbatch(ubatch_id)
+        except BaseException as error:  # noqa: BLE001 - reported below
+            errors[ubatch_id] = error
+        finally:
+            turns.finish(ubatch_id)
+
+    threads = [threading.Thread(target=run, args=(i,)) for i in ubatch_ids]
+    try:
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(MICROBATCH_HANDOFF_TIMEOUT_S)
+    finally:
+        for thread in threads:
+            ubatching._THREAD_ID_TO_CONTEXT.pop(thread.ident, None)
+    if errors:
+        raise next(iter(errors.values()))
+    return results
+
+
+def run_as_microbatch(ubatch_id: int, run: Callable[[], T]) -> T:
+    """Run ``run`` alone in a thread registered as microbatch ``ubatch_id``."""
+    return run_microbatch_threads(
+        lambda _: run(), MicrobatchTurns((ubatch_id,)), (ubatch_id,)
+    )[ubatch_id]

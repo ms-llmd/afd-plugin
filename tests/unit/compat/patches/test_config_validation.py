@@ -484,6 +484,86 @@ def test_config_validation_restores_npu_snapshot_when_platform_update_fails(
     assert args.all2all_backend == "allgather_reducescatter"
 
 
+class _V41ParallelConfig(SimpleNamespace):
+    """The parallel settings vLLM's V4.1 DBO checks read; ``use_ubatching``
+    follows ``enable_dbo`` and ``ubatch_size`` as vLLM's property does."""
+
+    @property
+    def use_ubatching(self):
+        return self.enable_dbo or self.ubatch_size > 1
+
+
+def _v41_dbo_config(
+    native,
+    *,
+    connector,
+    role="attention",
+    image_limit=0,
+    lora=False,
+    pcp_size=1,
+    all2all_backend="flashinfer_all2allv",
+):
+    """A V4.1 config with DBO on, built past vLLM's own constructor: only the
+    validation steps under test read it."""
+    config = object.__new__(native.VllmConfig)
+    config.model_config = SimpleNamespace(
+        architecture="DeepseekV41ForCausalLM",
+        hf_text_config=SimpleNamespace(model_type="deepseek_v41", engram_layer_ids=[1]),
+        enforce_eager=True,
+        is_encoder_decoder=False,
+        is_multimodal_model=True,
+        is_hybrid=False,
+        multimodal_config=SimpleNamespace(
+            get_limit_per_prompt=lambda modality: image_limit,
+            language_model_only=image_limit == 0,
+            enable_mm_embeds=False,
+            mm_encoder_only=False,
+        ),
+    )
+    config.parallel_config = _V41ParallelConfig(
+        enable_dbo=True,
+        ubatch_size=0,
+        data_parallel_size=2,
+        enable_elastic_ep=False,
+        prefill_context_parallel_size=pcp_size,
+        pipeline_parallel_size=1,
+        distributed_executor_backend="mp",
+        all2all_backend=all2all_backend,
+    )
+    config.lora_config = object() if lora else None
+    config.speculative_config = None
+    config.engram_config = None
+    config.compilation_config = SimpleNamespace(
+        cudagraph_mode=native.CUDAGraphMode.NONE
+    )
+    config.additional_config = {
+        "afd": {
+            "role": role,
+            "connector": connector,
+            "async": connector == "CAMAsyncMegaAFDConnector",
+        }
+    }
+    return config
+
+
+def _load_patch_over_native_checks(monkeypatch, native, *, device_type, checks):
+    """Load the config patch with ``checks`` standing in for vLLM's
+    ``VllmConfig.__post_init__``."""
+    _install_fake_vllm_config(monkeypatch)
+    _set_fake_platform(is_cuda=device_type == "cuda", device_type=device_type)
+    monkeypatch.setattr(
+        native,
+        "current_platform",
+        SimpleNamespace(uses_standalone_cpu_model_runner=lambda: False),
+    )
+    monkeypatch.setattr(
+        npu_compat, "apply_afd_ascend_config_patch_if_needed", lambda: None
+    )
+    patch = _load_patch_module()
+    monkeypatch.setattr(patch, "_original_vllm_config_post_init", checks)
+    return patch
+
+
 @pytest.mark.vllm_runtime
 @pytest.mark.parametrize(
     "connector,image_limit,lora,rejection",
@@ -500,52 +580,14 @@ def test_v41_dbo_revalidation_uses_native_runner_checks(
     native = pytest.importorskip("vllm.config.vllm")
     # Run the pinned validator that rejects PCP/multimodal DBO. Isolate the
     # rest of engine startup so the test needs neither weights nor an NPU.
-    config = object.__new__(native.VllmConfig)
-    config.model_config = SimpleNamespace(
-        hf_text_config=SimpleNamespace(model_type="deepseek_v41"),
-        enforce_eager=True,
-        is_encoder_decoder=False,
-        is_multimodal_model=True,
-        is_hybrid=False,
-        multimodal_config=SimpleNamespace(
-            get_limit_per_prompt=lambda modality: image_limit,
-            enable_mm_embeds=False,
-            mm_encoder_only=False,
-        ),
+    config = _v41_dbo_config(
+        native, connector=connector, image_limit=image_limit, lora=lora, pcp_size=2
     )
-    config.parallel_config = SimpleNamespace(
-        use_ubatching=True,
-        prefill_context_parallel_size=2,
-        pipeline_parallel_size=1,
-        distributed_executor_backend="mp",
-        all2all_backend="flashinfer_all2allv",
-    )
-    config.lora_config = object() if lora else None
-    config.compilation_config = SimpleNamespace(
-        cudagraph_mode=native.CUDAGraphMode.NONE
-    )
-    config.additional_config = {
-        "afd": {
-            "role": "attention",
-            "connector": connector,
-            "async": connector == "CAMAsyncMegaAFDConnector",
-        }
-    }
-    _install_fake_vllm_config(monkeypatch)
-    _set_fake_platform(is_cuda=False, device_type="npu")
-    monkeypatch.setattr(
+    patch = _load_patch_over_native_checks(
+        monkeypatch,
         native,
-        "current_platform",
-        SimpleNamespace(uses_standalone_cpu_model_runner=lambda: False),
-    )
-    monkeypatch.setattr(
-        npu_compat, "apply_afd_ascend_config_patch_if_needed", lambda: None
-    )
-    patch = _load_patch_module()
-    monkeypatch.setattr(
-        patch,
-        "_original_vllm_config_post_init",
-        native.VllmConfig._validate_model_runner,
+        device_type="npu",
+        checks=native.VllmConfig._validate_model_runner,
     )
     for _ in range(2):
         if rejection:
@@ -556,3 +598,61 @@ def test_v41_dbo_revalidation_uses_native_runner_checks(
         assert config.parallel_config.all2all_backend == "flashinfer_all2allv"
         assert "_get_dbo_unsupported_features" not in vars(config)
         assert "_resolve_and_verify_engram_config" not in vars(config)
+
+
+def _engram_and_runner_checks(config):
+    """The two steps of vLLM's ``VllmConfig.__post_init__`` that reject V4.1
+    DBO: Engram resolution and the model runner's DBO features."""
+    config._resolve_and_verify_engram_config()
+    config._validate_model_runner()
+
+
+@pytest.mark.vllm_runtime
+@pytest.mark.parametrize(
+    "connector,role,image_limit,lora,rejection",
+    [
+        ("DeepEPM2NAFDConnector", "attention", 0, False, None),
+        ("DeepEPM2NAFDConnector", "ffn", 0, False, None),
+        ("DeepEPM2NAFDConnector", "attention", 1, False, "multimodal models"),
+        ("DeepEPM2NAFDConnector", "attention", 0, True, "with LoRA"),
+        ("P2pNcclAFDConnector", "attention", 0, False, "Engram does not support DBO"),
+    ],
+    ids=["attention", "ffn", "image-input", "lora", "p2p"],
+)
+def test_v41_cuda_dbo_revalidation_resolves_engram_as_one_batch(
+    monkeypatch, connector, role, image_limit, lora, rejection
+):
+    """CUDA DeepSeek-V4.1 over DeepEP M2N validates DBO on both roles: Engram
+    resolves as for one batch, a text-only model drops vLLM's multimodal DBO
+    rejection, and vLLM's other DBO rejections stay; other connectors keep
+    vLLM's Engram rejection.
+
+    Why: vLLM rejects V4.1 Engram under any microbatching, and DBO for any
+    model with a multimodal config, which V4.1's always has; AFD gives each
+    microbatch its own Engram state and serves text only, on both roles
+    before the architecture is renamed.
+    """
+    native = pytest.importorskip("vllm.config.vllm")
+    config = _v41_dbo_config(
+        native,
+        connector=connector,
+        role=role,
+        image_limit=image_limit,
+        lora=lora,
+        all2all_backend="allgather_reducescatter",
+    )
+    patch = _load_patch_over_native_checks(
+        monkeypatch, native, device_type="cuda", checks=_engram_and_runner_checks
+    )
+
+    if rejection:
+        with pytest.raises(ValueError, match=rejection):
+            patch.__post_init__(config)
+    else:
+        patch.__post_init__(config)
+        # Resolved as vLLM does without DBO: DP replicas share host tables.
+        assert config.engram_config.dp_shared_memory is True
+    assert config.parallel_config.use_ubatching
+    assert config.parallel_config.all2all_backend == "allgather_reducescatter"
+    assert "_get_dbo_unsupported_features" not in vars(config)
+    assert "_resolve_and_verify_engram_config" not in vars(config)

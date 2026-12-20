@@ -312,7 +312,11 @@ CUDA V2 accepts exactly two native microbatches with Attention DP1 or DP > 1.
 The CUDA-only [V4 compatibility patch](../../../afd_plugin/compat/patches/gpu_deepseek_v4_dbo.py)
 owns aligned, persistent stage inputs, Indexer SM planning and pre-profile
 FlashMLA workspace reservation. The runner retains input buffers until native
-shutdown; Ascend and other models keep native preparation and profiling.
+shutdown. For DeepSeek-V4.1 the runner scopes the
+[V4.1 DBO patch](../../../afd_plugin/compat/patches/gpu_deepseek_v41_dbo.py)'s
+preparation instead: Indexer SM planning, the model state's microbatch
+preparation and per-microbatch lookback token ids. Ascend and other models
+keep native preparation and profiling.
 
 Ascend V2 supports exactly two native microbatches: synchronous CAMP2P
 requires Attention DP > 1 and supports graph DBO, while Async CAM uses eager

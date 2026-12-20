@@ -18,10 +18,14 @@ from the last KV source on run on each request's last window only, under a
 forward context of their own. ``AFDDecoderReplayLayers`` gives that context the
 step's AFD metadata, so those layers send their fewer rows through the same
 transaction.
+
+DBO (``--enable-dbo``) splits only decode steps into two microbatches, which
+keep their own step state (``gpu_deepseek_v41_dbo``); a step with a prefill
+runs as one batch and keeps bounded replay.
 """
 
 from collections.abc import Iterable, Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
@@ -35,9 +39,17 @@ from vllm.models.deepseek_v4.nvidia import model as v4_native
 from vllm.models.deepseek_v41.decoder_replay_layers import DecoderReplayLayers
 from vllm.models.deepseek_v41.nvidia import model as native
 from vllm.models.deepseek_v41.nvidia import vl_model as native_vl
+from vllm.models.deepseek_v41.nvidia.model_state import DeepseekV41ModelState
 from vllm.platforms import current_platform
 from vllm.transformers_utils.configs.deepseek_v41 import DeepseekV41Config
+from vllm.v1.worker import ubatching
+from vllm.v1.worker.gpu.model_states.interface import ModelState
 
+from afd_plugin.compat.patches.gpu_deepseek_v41_dbo import (
+    AFDDeepseekV41ModelState,
+    install_microbatch_state,
+    keep_decoder_replay_with_microbatches,
+)
 from afd_plugin.config import DEEPEP_M2N_CONNECTORS, AFDConfig, parse_afd_config
 from afd_plugin.forward_context import get_afd_metadata_from_forward_context
 from afd_plugin.model_executor.ffn.experts_shell import (
@@ -61,6 +73,8 @@ if TYPE_CHECKING:
     from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
 
 FFN_STAGE = "ffn"
+# The Attention DP sizes DBO runs at: 1A4F and 2A4F.
+MAX_DBO_ATTENTION_DP_SIZE = 2
 
 # The checkpoint's routed-expert tensors (``layers.<i>.ffn.experts.<e>.w1.weight``
 # and their scales), which only the FFN role loads.
@@ -93,11 +107,8 @@ def _validate_supported_config(
     # MegaMoE builds its experts without the factory, so they would stay local.
     if vllm_config.kernel_config.moe_backend in MEGA_MOE_BACKENDS:
         raise RuntimeError("AFD DeepSeek-V4.1 does not support MegaMoE")
-    # vLLM rejects these with Engram only under the native architecture name,
-    # which AFD rewrites, so restate the rule where the model is built.
-    parallel_config = vllm_config.parallel_config
-    if parallel_config.enable_dbo or parallel_config.use_ubatching:
-        raise RuntimeError("DeepSeek-V4.1 Engram does not support DBO or microbatching")
+    if vllm_config.parallel_config.use_ubatching:
+        _validate_microbatching(vllm_config, afd_config)
     reject_unsupported_features(vllm_config, "DeepSeek-V4.1", "LoRA")
     _validate_speculative_decoding(vllm_config, afd_config)
     if not afd_config.is_attention_server:
@@ -111,6 +122,46 @@ def _validate_supported_config(
     if multimodal_config is not None and not multimodal_config.language_model_only:
         raise RuntimeError(
             "AFD DeepSeek-V4.1 serves the text model: pass --language-model-only",
+        )
+
+
+def _validate_microbatching(
+    vllm_config: VllmConfig,
+    afd_config: AFDConfig,
+) -> None:
+    """Accept DBO only where the two V4.1 microbatches keep apart.
+
+    vLLM rejects DBO with Engram only under the native architecture name,
+    which AFD rewrites, so the scope is restated where the model is built.
+    """
+    parallel_config = vllm_config.parallel_config
+    # vLLM's workspace manager keeps a slot per microbatch only with
+    # --enable-dbo, which also fixes two microbatches.
+    if not parallel_config.enable_dbo:
+        raise RuntimeError(
+            "AFD DeepSeek-V4.1 runs microbatches only as DBO: pass --enable-dbo"
+        )
+    if not afd_config.is_attention_server:
+        return
+    # DSpark drafts after the step, from hidden states both microbatches write.
+    if vllm_config.speculative_config is not None:
+        raise RuntimeError(
+            "AFD DeepSeek-V4.1 DBO does not support speculative decoding"
+        )
+    if parallel_config.data_parallel_size > MAX_DBO_ATTENTION_DP_SIZE:
+        raise RuntimeError(
+            "AFD DeepSeek-V4.1 DBO runs at Attention DP "
+            f"{MAX_DBO_ATTENTION_DP_SIZE} or less"
+        )
+    # A split prefill would hash the Engram n-grams of the second
+    # microbatch's first tokens from the wrong history and lose bounded
+    # replay; vLLM splits a decode step under the decode threshold.
+    max_num_batched_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+    if parallel_config.dbo_prefill_token_threshold <= max_num_batched_tokens:
+        raise RuntimeError(
+            "AFD DeepSeek-V4.1 DBO splits only decode steps: set "
+            "--dbo-prefill-token-threshold above --max-num-batched-tokens "
+            f"({max_num_batched_tokens})"
         )
 
 
@@ -194,14 +245,18 @@ class AFDDecoderReplayLayers(DecoderReplayLayers):
     so the replay batch's context gets the step's. DeepEP M2N plans a step by
     the most rows an Attention rank sends, and every layer is an exchange of
     its own, so the replay layers send their fewer rows under the same plan.
+
+    Under DBO a replay batch belongs to a step that runs as one batch; inside a
+    microbatch thread the layers run on all of the microbatch's rows.
     """
 
     # Patch reason: vLLM creates the replay batch's forward context where the
     # AFD metadata provider does not see it, so the replay layers' remote
-    # experts would find no AFD metadata.
+    # experts would find no AFD metadata. Under DBO, a replay batch reached
+    # from a microbatch thread was prepared for another batch.
     # Patch functionality: before the layers run, give the replay batch's
     # context the AFD metadata of the forward it belongs to, then run vLLM's
-    # call unchanged.
+    # call unchanged; inside a DBO microbatch thread, refuse a replay batch.
     # Signature: matches upstream; no added parameters.
     # Upstream: vLLM v0.34.0, vllm/models/deepseek_v41/decoder_replay_layers.py,
     # DecoderReplayLayers.__call__.
@@ -215,6 +270,11 @@ class AFDDecoderReplayLayers(DecoderReplayLayers):
         # ### PATCH START: the replay batch shares the step's AFD metadata.
         replay_batch = self.replay_batch
         if replay_batch is not None:
+            if ubatching.dbo_enabled():
+                raise RuntimeError(
+                    "SWA bounded replay cannot run inside a DBO microbatch: the "
+                    "replay batch belongs to a step that runs as one batch"
+                )
             replay_batch.forward_context.additional_kwargs["afd_metadata"] = (
                 get_afd_metadata_from_forward_context()
             )
@@ -240,19 +300,24 @@ class AFDDeepseekV41ForCausalLM(AFDCausalLMHooks, native_vl.DeepseekV41ForCausal
 
     # Patch reason: vLLM's V4.1 MoE block builds its routed experts locally,
     # through DeepSeek V4's FusedMoEFactory name, and its replay layers run
-    # under a forward context without AFD metadata.
+    # under a forward context without AFD metadata. Under DBO, vLLM builds no
+    # replay layers and keeps step state both microbatches would share.
     # Patch functionality: while vLLM's constructor runs,
     # use_remote_experts_factory() sends that name's calls to build_expert().
     # vLLM's router scales the top-k weights, so the runner does not scale the
     # output. The replay layers vLLM built, if any, are rebuilt as
     # AFDDecoderReplayLayers from the same arguments, before vLLM's model
-    # state reads them.
+    # state reads them. Under DBO, vLLM builds the replay layers as without it
+    # (keep_decoder_replay_with_microbatches) and each microbatch gets its own
+    # step state (install_microbatch_state).
     # Signature: matches upstream; no added parameters.
     # Upstream: vLLM v0.34.0, vllm/models/deepseek_v41/nvidia/vl_model.py
     # Commit: 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         afd_config = parse_afd_config(vllm_config, validate=False)
         _validate_supported_config(vllm_config, afd_config)
+        parallel_config = vllm_config.parallel_config
+        uses_microbatches = parallel_config.use_ubatching
 
         def remote_experts(**kwargs: Any) -> "MoERunner":
             for name in BUILD_EXPERT_FIXED_ARGS:
@@ -261,8 +326,14 @@ class AFDDeepseekV41ForCausalLM(AFDCausalLMHooks, native_vl.DeepseekV41ForCausal
                 vllm_config, apply_routed_scale_to_output=False, **kwargs
             )
 
-        with use_remote_experts_factory(v4_native, remote_experts):
+        replay_scope: AbstractContextManager[None] = (
+            keep_decoder_replay_with_microbatches()
+            if uses_microbatches
+            else nullcontext()
+        )
+        with use_remote_experts_factory(v4_native, remote_experts), replay_scope:
             super().__init__(vllm_config=vllm_config, prefix=prefix)
+        self.uses_microbatches = uses_microbatches
         text_model = self.language_model.model
         replay_layers = text_model.decoder_replay_layers
         if replay_layers is not None:
@@ -274,6 +345,18 @@ class AFDDeepseekV41ForCausalLM(AFDCausalLMHooks, native_vl.DeepseekV41ForCausal
                 replay_layers.first_swa_prefix,
                 replay_layers.has_early_aux,
             )
+        if self.uses_microbatches:
+            install_microbatch_state(text_model, parallel_config.num_ubatches)
+
+    # Under DBO, AFD's subclass of vLLM's V4.1 model state prepares each
+    # microbatch of a split step apart.
+    def get_model_state_cls(self) -> type[ModelState]:
+        model_state_cls = super().get_model_state_cls()
+        if not self.uses_microbatches:
+            return model_state_cls
+        # The specialized decode, vLLM's other V4.1 state, is off under DBO.
+        assert model_state_cls is DeepseekV41ModelState
+        return AFDDeepseekV41ModelState
 
     # The remote experts hold no parameters; the FFN role loads their tensors.
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:

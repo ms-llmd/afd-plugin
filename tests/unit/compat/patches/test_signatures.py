@@ -230,6 +230,30 @@ def _use_installed_patch(binding, symbol, marker_name, install):
             id="ubatch-prepare",
         ),
         pytest.param(
+            GPU_UBATCH,
+            "UBatchRunner",
+            "prepare",
+            None,
+            "v41-ubatch-prepare",
+            id="v41-ubatch-prepare",
+        ),
+        pytest.param(
+            GPU_UBATCH,
+            "UBatchRunner",
+            "begin_capturable_run",
+            None,
+            "v41-ubatch-begin",
+            id="v41-ubatch-begin",
+        ),
+        pytest.param(
+            "vllm.models.deepseek_v41.nvidia.model",
+            "DeepseekV4Model",
+            "_decoder_replay_supported",
+            None,
+            "v41-dbo-replay",
+            id="v41-dbo-replay",
+        ),
+        pytest.param(
             "vllm.v1.worker.gpu.cudagraph_utils",
             "ModelCudaGraphManager",
             "run_fullgraph",
@@ -342,7 +366,15 @@ def test_patch_preserves_upstream_signature(
         pytest.skip("Async DP overrides apply only to the pinned Ascend runtime")
     if on_ascend and (
         adapter_module == "gpu_mrv2_ubatching"
-        or scope_name in {"fullgraph-replay", "v4-workspace-slot", "v41-dspark-drafter"}
+        or scope_name
+        in {
+            "fullgraph-replay",
+            "v4-workspace-slot",
+            "v41-dspark-drafter",
+            "v41-ubatch-prepare",
+            "v41-ubatch-begin",
+            "v41-dbo-replay",
+        }
     ):
         pytest.skip("CUDA overrides apply only to the pinned GPU runtime")
     # Ascend's platform module replaces TYPE_CHECKING-only config names with
@@ -427,6 +459,19 @@ def test_patch_preserves_upstream_signature(
         native_class = getattr(target, owner)
         binding = native_class.__new__(native_class)
         scope = adapter.use_v41_dspark_drafter(binding)
+    elif scope_name in {"v41-ubatch-prepare", "v41-ubatch-begin"}:
+        from afd_plugin.compat.patches import gpu_deepseek_v41_dbo as adapter
+
+        native_class = getattr(target, owner)
+        binding = native_class.__new__(native_class)
+        scope = adapter.use_v41_ubatch_preparation(
+            SimpleNamespace(ubatch_runner=binding, model_state=SimpleNamespace())
+        )
+    elif scope_name == "v41-dbo-replay":
+        from afd_plugin.compat.patches import gpu_deepseek_v41_dbo as adapter
+
+        binding = getattr(target, owner)
+        scope = adapter.keep_decoder_replay_with_microbatches()
     elif scope_name in {"ubatch-prepare", "fullgraph-replay", "npu-fullgraph-replay"}:
         if scope_name == "npu-fullgraph-replay":
             from afd_plugin.v1.worker.npu import attention_model_runner_v2 as adapter

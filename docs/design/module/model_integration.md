@@ -470,14 +470,29 @@ request's last window, under a forward context of its own.
 `AFDDecoderReplayLayers` gives that context the step's AFD metadata, so those
 layers' remote experts send their fewer rows in the step's transaction;
 DeepEP M2N plans a step by the most rows an Attention rank sends, and the FFN
-runs the rows that arrive in each layer. DBO and
-microbatching (unsupported with Engram), LoRA, MegaMoE and the specialized
+runs the rows that arrive in each layer. LoRA, MegaMoE and the specialized
 decode (`decode_backend`) are rejected during construction, and so is any
 speculative decoding but the target checkpoint's own DSpark drafter
 (`DSparkV41DraftModel`, without adaptive verification), which Attention runs
 alone. vLLM gives a draft loaded from another model or revision the same
 architecture name, so the check also compares the draft's model and revision
 with the target's.
+
+DBO is accepted only with `--enable-dbo` (two microbatches), at Attention DP 1
+or 2, without speculative decoding, with Engram tables each DP replica holds
+whole, and with `--dbo-prefill-token-threshold` above
+`--max-num-batched-tokens`, so only uniform decode steps split; a step with a
+longer prefill runs as one batch and keeps bounded replay. vLLM's V4.1 keeps
+step state that one layer writes and a later one reads across the routed
+experts' DBO yield (the sparse attention's top-k indices and candidate blocks,
+each Engram layer's staged rows and prefetch event, the lookback token ids and
+the replay starts); [`gpu_deepseek_v41_dbo.py`](../../../afd_plugin/compat/patches/gpu_deepseek_v41_dbo.py)
+gives each microbatch its own copy, keeps vLLM's replay layers for whole
+steps and refuses a replay batch inside a microbatch. On six H100 GPUs
+(2A4F) both DBO recipes kept the answers of the recipe without DBO (a
+long-context check and full GSM8K, 92.7% against 92.3%), and DBO changed
+decode-benchmark throughput by -3% to +8%. With CUDA graphs, the Attention
+workers can hang at shutdown when the FFN stops first.
 
 DSpark's drafter stages are DeepSeek V4 decoder layers with their own routed
 experts (3 stages of 128), built through the same factory name. vLLM would
