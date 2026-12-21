@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 from afd_plugin.config import (
     AFD_ASYNC_CONNECTOR,
     CAMP2P_CONNECTOR,
+    MEGA_CONNECTOR,
     AFDConfig,
     parse_afd_config,
 )
@@ -29,6 +30,11 @@ def fail_if_unsupported_npu_afd_features(
 
     afd_config = afd_config or parse_afd_config(vllm_config)
     is_dsv4 = _is_dsv4_target(vllm_config)
+    if afd_config.connector == AFD_ASYNC_CONNECTOR and _is_dsv41_target(vllm_config):
+        raise RuntimeError(
+            "DeepSeek-V4.1 supports synchronous CAMP2pAFDConnector with FFN-side "
+            "routing or CAMAsyncMegaAFDConnector with Attention-side routing",
+        )
     if afd_config.connector == AFD_ASYNC_CONNECTOR and not is_dsv4:
         raise RuntimeError(
             "Async CAM requires DeepSeek V4 with layered W4A8/W8A8 FFN experts"
@@ -40,6 +46,15 @@ def fail_if_unsupported_npu_afd_features(
         vllm_config,
     )
 
+    if afd_config.connector == MEGA_CONNECTOR:
+        from afd_plugin.connectors.npu.async_mega import validate_mega_config
+        from afd_plugin.model_executor.models.npu.deepseek_v4_mega import (
+            get_mega_model_spec,
+        )
+
+        validate_mega_config(vllm_config, afd_config, get_mega_model_spec(vllm_config))
+        return
+
     if afd_config.connector == AFD_ASYNC_CONNECTOR:
         _fail_if_unsupported_npu_afd_async_features(
             vllm_config,
@@ -49,6 +64,12 @@ def fail_if_unsupported_npu_afd_features(
         return
 
     if afd_config.compute_gate_on_attention:
+        if _is_dsv41_target(vllm_config):
+            raise RuntimeError(
+                "DeepSeek-V4.1 does not implement the synchronous CAMP2P "
+                "external-routing FFN path; run gate-on-Attention with the "
+                "CAMAsyncMegaAFDConnector",
+            )
         _fail_if_unsupported_sync_attention_gate(
             vllm_config, afd_config, extra_info, is_dsv4=is_dsv4
         )
@@ -84,17 +105,32 @@ def fail_if_unsupported_npu_afd_features(
 
 
 def _is_dsv4_target(vllm_config: VllmConfig) -> bool:
-    """Return whether the target model is DeepSeek V4."""
+    """Return whether the target model is DeepSeek V4 or V4.1."""
     model_config = vllm_config.model_config
     hf_config = getattr(model_config, "hf_config", None)
     if hf_config is None:
         hf_config = getattr(model_config, "hf_text_config", None)
     if hf_config is None:
         return False
-    if getattr(hf_config, "model_type", None) == "deepseek_v4":
+    if getattr(hf_config, "model_type", None) in ("deepseek_v4", "deepseek_v41"):
         return True
     architectures = getattr(hf_config, "architectures", ()) or ()
     return any("DeepseekV4" in str(architecture) for architecture in architectures)
+
+
+def _is_dsv41_target(vllm_config: VllmConfig) -> bool:
+    """Return whether the admission target is the native DeepSeek V4.1 model."""
+
+    model_config = vllm_config.model_config
+    hf_config = getattr(model_config, "hf_text_config", None)
+    if hf_config is None:
+        hf_config = getattr(model_config, "hf_config", None)
+    if hf_config is None:
+        return False
+    if getattr(hf_config, "model_type", None) == "deepseek_v41":
+        return True
+    architectures = getattr(hf_config, "architectures", ()) or ()
+    return any("DeepseekV41" in str(architecture) for architecture in architectures)
 
 
 def _fail_if_unsupported_sync_attention_gate(
@@ -104,13 +140,7 @@ def _fail_if_unsupported_sync_attention_gate(
     *,
     is_dsv4: bool,
 ) -> None:
-    """Restrict the sync Attention-side gate prototype to what it supports today.
-
-    DBO and ubatching are rejected rather than merely unused: the sync shell does not
-    call the DBO yield, so enabling DBO here would interleave microbatches against a
-    transport that never yields. Not calling the yield is not the same as forbidding
-    the feature.
-    """
+    """Validate the V4 TP=1 routing channel and its two-stage DBO configuration."""
 
     parallel = vllm_config.parallel_config
     # The routing travels on each rank's own activation, and only the TP=1 shape has
@@ -122,10 +152,23 @@ def _fail_if_unsupported_sync_attention_gate(
             f"TP={int(parallel.tensor_parallel_size)}",
         )
     if bool(parallel.enable_dbo) or bool(parallel.use_ubatching):
-        raise RuntimeError(
-            "Attention-side gate with the synchronous connector does not support "
-            "DBO or ubatching yet",
-        )
+        if int(parallel.num_ubatches) != 2:
+            raise RuntimeError(
+                "Attention-side gate with the synchronous connector requires "
+                f"exactly two microbatches; got {int(parallel.num_ubatches)}",
+            )
+        # At DP=1 the runtime never builds the ubatch runner, so accepting the
+        # configuration here would silently run without overlap.
+        if (
+            getattr(afd_config, "role", None) == "attention"
+            and int(parallel.data_parallel_size) <= 1
+        ):
+            raise RuntimeError(
+                "Attention-side gate with the synchronous connector requires "
+                "Attention DP > 1 for DBO/ubatching; at DP=1 the runtime does not "
+                "build the ubatch runner and DBO would not run. Got "
+                f"DP={int(parallel.data_parallel_size)}",
+            )
     if afd_config.connector != CAMP2P_CONNECTOR:
         raise RuntimeError(
             "Attention-side gate is only supported with "
@@ -233,13 +276,12 @@ def _fail_if_unsupported_npu_afd_async_features(
                 f"divisible by {ATTN_RANKS_PER_DP_CONFIG_KEY}",
             )
         additional_config = vllm_config.additional_config
-        if additional_config.get("enable_shared_expert_dp", False) or any(
+        if any(
             int(size) > 0
             for size in additional_config.get("finegrained_tp_config", {}).values()
         ):
             raise RuntimeError(
-                "AFD NPU ModelRunnerV2 Async CAM does not support finegrained TP "
-                "or shared-expert DP",
+                "AFD NPU ModelRunnerV2 Async CAM does not support finegrained TP",
             )
     if extra_info.dynamic_quant != 1:
         raise RuntimeError(

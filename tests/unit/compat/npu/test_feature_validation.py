@@ -186,7 +186,9 @@ def test_camp2p_admission_after_connector_preloaded(monkeypatch):
             id="four-ubatches",
         ),
         pytest.param(
-            _config_with(extra_config={"quant_mode": 1}), "quant_mode=0", id="quant"
+            _config_with(extra_config={"quant_mode": 1}),
+            r"supports quant_mode=\[0, 4\]; got 1",
+            id="quant",
         ),
         pytest.param(
             _config_with(connector="P2pNcclAFDConnector", extra_config={"core_num": 8}),
@@ -427,13 +429,6 @@ def test_npu_async_feature_validation_checks_receive_capacity(
     "extra_config,additional_config,model_type,use_mla,error",
     [
         ({}, {"mix_placement": True}, "deepseek_v4", False, "routed-only"),
-        (
-            {},
-            {"enable_shared_expert_dp": True},
-            "deepseek_v4",
-            False,
-            "shared-expert DP",
-        ),
         *[
             (
                 {},
@@ -468,6 +463,17 @@ def test_npu_async_mrv2_feature_boundaries(
     config.model_config.hf_text_config.model_type = model_type
     with pytest.raises(RuntimeError, match=error):
         _admit(config)
+
+
+def test_npu_async_mrv2_features_allow_shared_expert_dp():
+    config = _config_with(
+        **ASYNC_CAM,
+        enable_expert_parallel=True,
+        tensor_parallel_size=2,
+        extra_config={"attn_ranks_per_dp": 2},
+    )
+    config.additional_config["enable_shared_expert_dp"] = True
+    _admit(config)
 
 
 @pytest.mark.parametrize(
@@ -533,4 +539,38 @@ def test_dspark_requires_strict_model_type_even_with_dsv4_architecture(role):
     config.model_config.hf_config.architectures = ["DeepseekV4ForCausalLM"]
     config.model_config.hf_text_config.model_type = "deepseek_v2"
     with pytest.raises(RuntimeError, match="DSpark supports only DeepSeek-V4"):
+        _admit(config)
+
+
+def test_dsv41_sync_gate_on_attention_is_rejected_at_admission():
+    config = _vllm_config(
+        connector="CAMP2pAFDConnector",
+        compute_gate_on_attention=True,
+    )
+    config.model_config.hf_text_config.model_type = "deepseek_v41"
+
+    with pytest.raises(RuntimeError, match="DeepSeek-V4.1 does not implement"):
+        _admit(config)
+
+
+def test_dsv41_sync_gate_on_ffn_is_admitted():
+    config = _vllm_config(
+        connector="CAMP2pAFDConnector",
+        compute_gate_on_attention=False,
+    )
+    config.model_config.hf_text_config.model_type = "deepseek_v41"
+
+    _admit(config)
+
+
+def test_dsv41_async_cam_is_rejected_at_admission():
+    config = _vllm_config(
+        connector="CAMAsyncAFDConnector",
+        async_dp=True,
+        compute_gate_on_attention=True,
+        extra_config={"dynamicQuant": 1},
+    )
+    config.model_config.hf_text_config.model_type = "deepseek_v41"
+
+    with pytest.raises(RuntimeError, match="synchronous CAMP2pAFDConnector"):
         _admit(config)

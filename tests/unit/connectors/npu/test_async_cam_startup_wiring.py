@@ -1,5 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
+# Description: Real startup call sites with host stubs; not device execution coverage.
+# Create: 2026-10-19
+# Note: The tests observe whether invalid configurations reach group creation.
+# History: 2026-10-19 create
 """Real startup call sites with host stubs; not device execution coverage."""
 
 import json
@@ -25,10 +29,16 @@ from afd_plugin.validation import validate_npu_model_runner_v2_config
 from tests.unit.fakes.async_cam_startup import MemoryStore, startup_world
 from tests.unit.fakes.async_ffn import (
     load_async_modules,
+    load_ffn_owners,
     load_host_module,
 )
 from tests.unit.fakes.graph import Graph
 from tests.unit.fakes.vllm_config import npu_dspark_config, npu_vllm_config
+
+
+@pytest.fixture
+def ffn_owners(modules, monkeypatch):
+    return load_ffn_owners(monkeypatch, modules)
 
 
 @pytest.fixture
@@ -305,21 +315,6 @@ def test_mega_binding_failure_reaches_peer_and_retains_resources(
     assert h.connector.is_initialized
 
 
-@pytest.mark.parametrize(
-    "field",
-    [
-        "ffn_two_stream",
-        "ffn_compute_aic_num",
-        "ffn_compute_aiv_num",
-        "ffn_combine_aiv_num",
-    ],
-)
-def test_removed_two_stream_options_are_rejected(modules, field):
-    _, connector, _ = modules
-    with pytest.raises(ValueError, match="unknown AFD async connector_extra_config"):
-        connector.AFDAsyncExtraInfo.from_mapping({field: True})
-
-
 @pytest.mark.parametrize("mode", ["eager", "full"])
 @pytest.mark.parametrize("role", ["attention", "ffn"])
 @pytest.mark.parametrize("tokens,tp", [(65535, 1), (65536, 1), (65536, 2), (131072, 2)])
@@ -412,7 +407,7 @@ def test_executor_error_reaches_store_without_retrying_transport_loader(
 
     monkeypatch.setattr(
         sys.modules["afd_plugin.compat.npu.ops"],
-        "ensure_cam_async_ops_available",
+        "ensure_afd_async_ops_available",
         unavailable_transport_ops,
     )
     module = load_host_module(monkeypatch, "afd_plugin.connectors.npu.async_cam")
@@ -619,37 +614,6 @@ def test_attention_keeps_paired_warmup_and_waits_for_receiver(modules):
     assert calls == ["send", "receive", "device-done", "warmup", "captured", "service"]
 
 
-@pytest.fixture
-def ffn_owners(modules, monkeypatch):
-    _, _, async_runtime = modules
-    for name in (
-        "vllm.compilation.monitor",
-        "vllm.config",
-        "vllm.forward_context",
-        "vllm.platforms",
-        "afd_plugin.v1.worker.attention_metadata",
-        "afd_plugin.v1.worker.cuda_graph",
-        "vllm.distributed.parallel_state",
-        "vllm.v1.worker.worker_base",
-        "vllm.v1.worker.workspace",
-        "vllm_ascend.ascend_config",
-        "vllm_ascend.cpu_binding",
-        "vllm_ascend.worker.worker",
-    ):
-        module = ModuleType(name)
-        module.__dict__["__getattr__"] = lambda attr: MagicMock(name=attr)
-        if name == "vllm_ascend.worker.worker":
-            module.__dict__["NPUWorker"] = object
-        monkeypatch.setitem(sys.modules, name, module)
-    load_host_module(monkeypatch, "afd_plugin.model_executor.models.model_utils")
-    load_host_module(monkeypatch, "afd_plugin.connectors.factory")
-    sync_runtime = load_host_module(
-        monkeypatch, "afd_plugin.v1.worker.npu.ffn_model_runner"
-    )
-    worker = load_host_module(monkeypatch, "afd_plugin.v1.worker.npu.ffn_worker")
-    return sync_runtime, async_runtime, worker
-
-
 @pytest.fixture(params=["attention", "ffn"])
 def npu_worker(request, ffn_owners, monkeypatch):
     _, _, ffn_module = ffn_owners
@@ -710,7 +674,7 @@ def npu_worker(request, ffn_owners, monkeypatch):
             raise RuntimeError("transport operators unavailable")
 
     worker._init_device = initialize_device
-    monkeypatch.setattr(module, "ensure_cam_async_ops_available", load_ops)
+    monkeypatch.setattr(module, "ensure_afd_async_ops_available", load_ops)
     monkeypatch.setattr(
         module, "init_workspace_manager", lambda *args: events.append("workspace")
     )
@@ -752,7 +716,7 @@ def test_worker_rejects_deployment_before_device_initialization(
 def test_worker_prepares_role_config_and_dbo_before_native_device(npu_worker):
     worker = npu_worker.worker
     worker.init_device()
-    assert npu_worker.events == ["device", "ops", "workspace", "runner"]
+    assert npu_worker.events == ["ops", "device", "workspace", "runner"]
     assert worker.model_config is worker.vllm_config.model_config
     assert worker.model_config.hf_config.architectures == ["AFDDeepseekV4ForCausalLM"]
     parallel = worker.vllm_config.parallel_config
@@ -779,11 +743,11 @@ def test_dspark_transport_dimensions_fail_before_device(npu_worker):
     assert npu_worker.events == []
 
 
-def test_missing_transport_operators_fail_before_workspace_or_runner(npu_worker):
+def test_missing_transport_operators_fail_before_native_device_and_hccl(npu_worker):
     npu_worker.fail_ops = True
     with pytest.raises(RuntimeError, match="transport operators unavailable"):
         npu_worker.worker.init_device()
-    assert npu_worker.events == ["device", "ops"]
+    assert npu_worker.events == ["ops"]
 
 
 @pytest.mark.parametrize("npu_worker", ["ffn"], indirect=True)
@@ -791,7 +755,7 @@ def test_ffn_device_capability_fails_before_workspace_or_runner(npu_worker):
     npu_worker.module.get_ascend_device_type.return_value = object()
     with pytest.raises(ValueError, match="requires Ascend 910C/A3"):
         npu_worker.worker.init_device()
-    assert npu_worker.events == ["device"]
+    assert npu_worker.events == []
 
 
 @pytest.fixture

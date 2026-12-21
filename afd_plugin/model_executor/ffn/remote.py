@@ -7,15 +7,15 @@ from __future__ import annotations
 
 import importlib
 import math
-from typing import Any
+import threading
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from typing import Any, Protocol
 
 import torch
 from torch import nn
 from vllm.config import VllmConfig, get_current_vllm_config
-from vllm.distributed import (
-    get_tensor_model_parallel_rank,
-    tensor_model_parallel_all_gather,
-)
+from vllm.distributed import get_tensor_model_parallel_rank
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers import fused_moe
 from vllm.model_executor.layers.fused_moe.config import (
@@ -30,18 +30,13 @@ from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.model_executor.layers.fused_moe.router.fused_moe_router import (
     FusedMoERouter,
 )
-from vllm.model_executor.layers.fused_moe.router.fused_topk_router import fused_topk
 from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
 from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
     SharedExperts,
     SharedExpertsOrder,
 )
-from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
-from vllm.model_executor.models.utils import (
-    extract_layer_index,
-    sequence_parallel_chunk,
-)
+from vllm.model_executor.models.utils import extract_layer_index
 from vllm.platforms import current_platform
 
 from afd_plugin.config import parse_afd_config
@@ -55,11 +50,6 @@ from afd_plugin.forward_context import get_afd_metadata_from_forward_context
 from afd_plugin.v1.worker.dbo import maybe_apply_dbo_yield
 
 UNROUTED_EXPERT_ID = -1
-# The only device validated for native-factory Attention MoE runners. Each
-# connector's registration names its runner: AFDRemoteMoERunner for CUDA P2P,
-# and for DeepEP M2N AFDRoutedExpertsMoERunner, vLLM's runner whose routed
-# experts send the routes.
-ATTENTION_MOE_RUNNER_DEVICE = "cuda"
 
 
 def _unroute_tp_padding(topk_ids: torch.Tensor, num_tokens: int) -> torch.Tensor:
@@ -97,7 +87,7 @@ def _send_attention_output(
     hidden_states: torch.Tensor,
     *,
     layer_idx: int,
-    **send_kwargs: torch.Tensor,
+    **send_kwargs: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
 ) -> int:
     """Send a layer's Attention output to the FFN role; return the stage to
     receive."""
@@ -120,56 +110,16 @@ def _send_attention_output(
 class RemoteFFNProxy(nn.Module):
     """FFN stage executed through the AFD connector.
 
-    By default the proxy is parameter-free: it sends the hidden states and the
-    FFN role runs the complete MLP or MoE block. A model whose connector routes
-    on Attention (an M2N routed-experts connector such as DeepEP M2N) sets
-    ``gate``, ``top_k``, ``renormalize`` and ``tp_size`` after construction,
-    from its model and parallel config. The proxy then computes the gate and
-    vLLM's default fused top-k (``FusedTopKRouter``; EPLB is not supported)
-    and sends ``topk_ids`` and ``topk_weights``; combine returns the top-k
-    weighted sum, which replaces the native MoE block's output.
-
-    With Attention TP > 1 every TP rank holds the same tokens after the
-    attention all-reduce; dispatching them from every rank would make the FFN
-    run each token TP times. Each rank instead pads the tokens to a multiple
-    of ``tp_size`` (``sequence_parallel_chunk``), routes and dispatches only
-    its slice, and the TP group all-gathers the combined slices, as vLLM's
-    sequence-parallel MoE does. Padding rows get ``UNROUTED_EXPERT_ID`` and
-    reach no FFN rank; they are dropped after the all-gather.
+    The proxy is parameter-free: it sends the hidden states and the FFN role
+    runs the complete MLP or MoE block.
     """
 
     def __init__(self, *, layer_idx: int) -> None:
         super().__init__()
         self.layer_idx = layer_idx
-        self.gate: ReplicatedLinear | None = None
-        self.top_k = 0
-        self.renormalize = False
-        self.tp_size = 1
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        if self.gate is None:
-            return self._send_and_receive(hidden_states)
-        num_tokens = hidden_states.shape[0]
-        if self.tp_size > 1:
-            hidden_states = sequence_parallel_chunk(hidden_states)
-        router_logits, _ = self.gate(hidden_states)
-        topk_weights, topk_ids, _ = fused_topk(
-            hidden_states=hidden_states,
-            gating_output=router_logits,
-            topk=self.top_k,
-            renormalize=self.renormalize,
-        )
-        if self.tp_size > 1:
-            topk_ids = _unroute_tp_padding(topk_ids, num_tokens)
-        output = self._send_and_receive(
-            hidden_states,
-            topk_ids=topk_ids,
-            topk_weights=topk_weights,
-        )
-        if self.tp_size > 1:
-            output = tensor_model_parallel_all_gather(output, 0)
-            output = output[:num_tokens]
-        return output
+        return self._send_and_receive(hidden_states)
 
     def _send_and_receive(
         self,
@@ -322,7 +272,7 @@ class AFDRoutedExpertsMoERunner(MoERunner):
     microbatch before the runner reads it, so each microbatch needs its own
     output slot. vLLM picks the slot per microbatch only when its runner gets
     ``enable_dbo``, but AFD also runs two microbatches with ``--ubatch-size 2``
-    alone. Pass ``enable_dbo`` whenever vLLM microbatches; vLLM 0.32 reads the
+    alone. Pass ``enable_dbo`` whenever vLLM microbatches; vLLM 0.34 reads the
     runner's ``enable_dbo`` only to pick that slot.
     """
 
@@ -341,7 +291,8 @@ class AFDRemoteMoERunner(MoERunner):
     the model's gate (``compute_gate_on_attention``), it applies the gate as
     native ``MoERunner._forward_impl`` does, ignoring its ``router_logits``
     argument, and sends the logits with the hidden states; the FFN role runs
-    its external-router experts.
+    its external-router experts. The runner sends ``input_ids`` when the
+    native block passes them.
     """
 
     def __init__(
@@ -382,15 +333,15 @@ class AFDRemoteMoERunner(MoERunner):
         input_ids: torch.Tensor | None = None,
         shared_experts_input: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        if input_ids is not None:
-            raise NotImplementedError(
-                "experts-boundary input_ids transport is not implemented",
-            )
         if shared_experts_input is not None:
             raise NotImplementedError(
                 "Attention remote MoE has no local shared experts",
             )
         send_kwargs: dict[str, torch.Tensor] = {}
+        if input_ids is not None:
+            # A hash-routed model (DeepSeek V4): the FFN role's router needs
+            # the token ids.
+            send_kwargs["input_ids"] = input_ids
         if self.gate is not None:
             router_logits, _ = self.gate(hidden_states)
             send_kwargs["router_logits"] = router_logits
@@ -407,11 +358,62 @@ class AFDRemoteMoERunner(MoERunner):
         )
 
 
+# Native FusedMoEFactory arguments that build_expert() sets itself; callers
+# forwarding a native block's arguments drop them.
+BUILD_EXPERT_FIXED_ARGS = (
+    "quant_config",
+    "enable_eplb",
+    "num_redundant_experts",
+    "is_sequence_parallel",
+)
+# Serializes use_remote_experts_factory(); reentrant, so a nested swap raises.
+FACTORY_SWAP_LOCK = threading.RLock()
+
+
+class _NativeMoEModel(Protocol):
+    """A vLLM model module whose MoE block calls the module's FusedMoEFactory."""
+
+    __name__: str
+    FusedMoEFactory: Callable[..., MoERunner]
+
+
+@contextmanager
+def use_remote_experts_factory(
+    native_model: _NativeMoEModel,
+    remote_experts: Callable[..., MoERunner],
+) -> Iterator[None]:
+    """Send this thread's ``native_model.FusedMoEFactory`` calls to
+    ``remote_experts`` while the ``with`` block builds an Attention MoE block
+    (RFC #630, option B). A lock is held until vLLM's factory is restored, also
+    on error. Other threads keep vLLM's factory; an already replaced one raises.
+    """
+    with FACTORY_SWAP_LOCK:
+        native_factory = native_model.FusedMoEFactory
+        if native_factory is not fused_moe.FusedMoEFactory:
+            raise RuntimeError(
+                f"{native_model.__name__}.FusedMoEFactory is already replaced"
+            )
+        owner = threading.get_ident()
+
+        def factory(**kwargs: Any) -> MoERunner:
+            if threading.get_ident() != owner:
+                return native_factory(**kwargs)
+            return remote_experts(**kwargs)
+
+        native_model.FusedMoEFactory = factory
+        try:
+            yield
+        finally:
+            native_model.FusedMoEFactory = native_factory
+
+
 def build_expert(
     vllm_config: VllmConfig,
     *,
     gate: nn.Module | None,
     shared_experts: nn.Module | None = None,
+    apply_routed_scale_to_output: bool = True,
+    model_computes_router_logits: bool = False,
     **moe_kwargs: Any,
 ) -> MoERunner:
     """Build an Attention-role MoE ``experts`` module through native
@@ -419,24 +421,50 @@ def build_expert(
 
     ``moe_kwargs`` are the native model's ``FusedMoEFactory`` arguments. Pass
     the model's gate exactly when ``compute_gate_on_attention`` is set; the
-    runner then applies it. Pass the shared experts when Attention runs them
-    (DeepEP M2N). The configured connector's registration names the runner
-    class, imported here. This function fixes the arguments that describe
-    local experts: the runner registers like a native MoE layer but allocates
-    no expert weights and runs no expert kernel.
+    runner then applies it. A model whose native block computes the router
+    logits itself and passes them to the runner (Gemma 4, under DeepEP M2N)
+    sets ``model_computes_router_logits`` and passes no gate: the runner
+    routes from those logits. That needs ``compute_gate_on_attention`` and a
+    connector whose runner routes on Attention. Pass the shared experts when
+    Attention runs them (DeepEP M2N). By default vLLM's runner scales the
+    combined routed output, as native DeepSeek-V2 does; a model whose router
+    scales the top-k weights passes ``apply_routed_scale_to_output=False``.
+    The configured connector's registration names the runner class, imported
+    here. This function fixes the arguments that describe local experts: the
+    runner registers like a native MoE layer but allocates no expert weights
+    and runs no expert kernel.
     """
     afd_config = parse_afd_config(vllm_config, validate=False)
-    runner_path = AFDConnectorFactory.get_attention_moe_runner(afd_config.connector)
-    placement = (current_platform.device_type, afd_config.connector)
-    if runner_path is None or placement[0] != ATTENTION_MOE_RUNNER_DEVICE:
+    device_type = current_platform.device_type
+    runner_path = AFDConnectorFactory.get_attention_moe_runner(
+        afd_config.connector, device_type
+    )
+    if runner_path is None:
+        placement = (device_type, afd_config.connector)
         raise ValueError(
             f"unsupported Attention remote MoE configuration: {placement!r}",
         )
     runner_module, runner_class = runner_path
-    if (gate is not None) != afd_config.compute_gate_on_attention:
+    runner_cls = getattr(importlib.import_module(runner_module), runner_class)
+    takes_gate = (
+        afd_config.compute_gate_on_attention and not model_computes_router_logits
+    )
+    if (gate is not None) != takes_gate:
         raise ValueError(
             "Attention remote MoE takes the model's gate if and only if "
-            "compute_gate_on_attention is set",
+            "compute_gate_on_attention is set and the model does not compute "
+            "its own router logits",
+        )
+    # Only vLLM's routing runner reads the model's logits. The P2P runner
+    # sends the experts' input, or its own gate's logits, so the FFN role
+    # would route from the wrong tensor.
+    if model_computes_router_logits and not (
+        afd_config.compute_gate_on_attention
+        and issubclass(runner_cls, AFDRoutedExpertsMoERunner)
+    ):
+        raise ValueError(
+            "model_computes_router_logits requires compute_gate_on_attention "
+            "and a connector whose Attention runner routes (DeepEP M2N)",
         )
     parallel_config = vllm_config.parallel_config
     if parallel_config.enable_eplb:
@@ -456,9 +484,8 @@ def build_expert(
     ):
         raise ValueError("routed_scaling_factor must be finite")
     # A parameter-free container: no local quantized weights, transforms or
-    # EPLB, and unit TP/DP/PCP sizes, so no expert sharding. vLLM's runner
-    # scales the combined routed output, as native; the P2P runner returns the
-    # FFN output, which the FFN role has already scaled.
+    # EPLB, and unit TP/DP/PCP sizes, so no expert sharding. The P2P runner
+    # returns the FFN output, which the FFN role has already scaled.
     factory_kwargs: dict[str, Any] = {
         "gate": gate,
         "quant_config": None,
@@ -468,14 +495,14 @@ def build_expert(
         "routed_output_transform": None,
         "n_shared_experts": None,
         "fuse_shared_experts": False,
-        "apply_routed_scale_to_output": True,
+        "apply_routed_scale_to_output": apply_routed_scale_to_output,
         "enable_eplb": False,
         "num_redundant_experts": 0,
         "is_sequence_parallel": False,
         "tp_size": 1,
         "dp_size": 1,
         "pcp_size": 1,
-        "runner_cls": getattr(importlib.import_module(runner_module), runner_class),
+        "runner_cls": runner_cls,
         "runner_args": None,
         "routed_experts_cls": AFDRemoteRoutedExperts,
         "routed_experts_args": None,
@@ -486,14 +513,20 @@ def build_expert(
             "Attention remote MoE factory reserves these arguments: "
             + ", ".join(sorted(reserved)),
         )
+    if device_type == "npu":
+        from afd_plugin.model_executor.ffn.npu.remote import cam_factory_kwargs
+
+        factory_kwargs.update(cam_factory_kwargs())
     return fused_moe.FusedMoEFactory(**moe_kwargs, **factory_kwargs)
 
 
 __all__ = [
+    "BUILD_EXPERT_FIXED_ARGS",
     "AFDRemoteMoEMethod",
     "AFDRemoteMoERunner",
     "AFDRemoteRoutedExperts",
     "AFDRoutedExpertsMoERunner",
     "RemoteFFNProxy",
     "build_expert",
+    "use_remote_experts_factory",
 ]

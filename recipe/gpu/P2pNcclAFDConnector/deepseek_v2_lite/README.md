@@ -1,8 +1,8 @@
 # DeepSeek-V2-Lite AFD Examples
 
 End-to-end launch scripts for running DeepSeek-V2-Lite with the AFD
-(Attention-FFN Disaggregation) plugin targeting vLLM `v0.32.0`. These are
-deployment examples, not v0.32 recipe validation. See the
+(Attention-FFN Disaggregation) plugin targeting vLLM `v0.34.0`. These are
+deployment examples. See the
 [runtime matrix](../../../../docs/support.md#tested-runtime-matrix)
 for tested E2E configurations.
 
@@ -17,7 +17,7 @@ for tested E2E configurations.
 - Four GPUs for the default `2A2F` colocation layout and the `2p1a1f_*`
   examples; `LAYOUT=4A4F` needs eight GPUs, and `LAYOUT=2A0F,0A2F` two GPUs
   on each of two pods.
-- vLLM `v0.32.0` and the `afd-plugin` package installed in the same
+- vLLM `v0.34.0` and the `afd-plugin` package installed in the same
   environment (see repository root `AGENTS.md`).
 - DeepSeek-V2-Lite weights on disk. Colocation scripts default to
   `/path/model_weights/DeepSeek-V2-Lite`; disaggregation scripts default to
@@ -46,7 +46,8 @@ for tested E2E configurations.
 
 ### 1. Prefill/Decode Disaggregation — `1a1f`
 
-5 processes, 4 GPU workers + 1 proxy server:
+5 processes, 4 GPU workers + 1 proxy server, started by the shared
+[disaggregation launcher](../../common/README.md#prefilldecode-disaggregation):
 
 | GPUs | Role                | Port  |
 |------|---------------------|-------|
@@ -73,7 +74,7 @@ Attention HTTP port 18000):
 ## Running
 
 Pick a script and execute it from the repository root. Each script
-backgrounds its workers and writes per-worker logs (`afd_prefill0.log`, `afd_prefill1.log`, `attn.log`, `ffn.log`) in the current directory.
+backgrounds its workers and writes per-worker logs (`afd_prefill0.log`, `afd_prefill1.log`, `attn.log`, `ffn.log`, and `proxy.log` in disaggregation) in the current directory.
 
 Wait for `attn.log` (and `afd_prefill0.log`, `afd_prefill1.log` in disaggregation) to print the `Application startup complete` line
 before sending traffic.
@@ -89,9 +90,11 @@ bash recipe/gpu/P2pNcclAFDConnector/deepseek_v2_lite/prefill_decode_colocation/2
 
 ```bash
 export MODEL_PATH=/path/model_weights/DeepSeek-V2-Lite
-export VLLM_USE_V2_MODEL_RUNNER=1
 bash recipe/gpu/P2pNcclAFDConnector/deepseek_v2_lite/prefill_decode_disaggregation/2p1a1f_graph_dbo.sh
 ```
+
+Stop it with Ctrl-C or SIGTERM: the script stops Attention and the FFN, then
+the prefill servers, then the proxy.
 
 ### Running the benchmark
 
@@ -117,8 +120,8 @@ for smaller smoke runs or larger throughput sweeps.
 
 Every AFD worker is wired through `--additional-config` with the same
 shape; `role` differs between attention and FFN. The colocation launcher
-builds it from `LAYOUT` (the disaggregation scripts write it inline, on port
-6269); print it with `AFD_DRY_RUN=1`:
+builds it from `LAYOUT` (the disaggregation launcher for one rank each, on
+port 6269); print it with `AFD_DRY_RUN=1`:
 
 ```jsonc
 {

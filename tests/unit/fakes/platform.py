@@ -1,10 +1,49 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""A CUDA-like vLLM platform for device-selection tests on hosts without GPUs."""
+"""Platform helpers for host-side vLLM tests."""
 
 from __future__ import annotations
 
+import sys
+from collections.abc import Callable
+from types import SimpleNamespace
+from typing import Any
+
 import pytest
+
+
+def use_cpu_moe_factory(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Build CPU test runners with vLLM's factory even after Ascend patches it."""
+    ascend_patch = sys.modules.get("vllm_ascend.patch.platform.patch_fused_moe")
+    if ascend_patch is not None:
+        from afd_plugin.model_executor.ffn import remote
+
+        factory = SimpleNamespace(FusedMoEFactory=ascend_patch._original_FusedMoE)
+        monkeypatch.setattr(remote, "fused_moe", factory)
+
+
+def run_moe_runner_on_host(
+    monkeypatch: pytest.MonkeyPatch,
+    runner: Any,
+    select_experts: Callable[..., Any],
+) -> None:
+    """Run vLLM's MoE runner on the host: its custom op and top-k kernel need
+    CUDA, so call ``_forward_impl`` directly, without DP metadata, and route
+    with ``select_experts``."""
+    # Deferred: this fakes module must import on CPU-only hosts without vLLM.
+    from vllm.model_executor.layers.fused_moe.runner import moe_runner
+
+    monkeypatch.setattr(
+        moe_runner, "get_forward_context", lambda: SimpleNamespace(dp_metadata=None)
+    )
+    monkeypatch.setattr(
+        runner,
+        "_forward_entry",
+        lambda states, logits, shared_input, input_ids, *_: runner._forward_impl(
+            states, logits, shared_input, input_ids
+        ),
+    )
+    monkeypatch.setattr(runner.router, "select_experts", select_experts)
 
 
 def cuda_like_platform(monkeypatch: pytest.MonkeyPatch) -> type:

@@ -1,5 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
+# Description: vLLM AFD plugin: Attention-FFN Disaggregation support.
+# Create: 2026-05-15
+# Note: Plugin registration installs the AFD model aliases.
+# History: 2026-05-15 create
 """vLLM AFD plugin: Attention-FFN Disaggregation support."""
 
 from __future__ import annotations
@@ -13,6 +17,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, cast
 
+from afd_plugin.compat.npu.ops import prepare_afd_ascend950_vendor
 from afd_plugin.config import AFDConfig, parse_afd_config, parse_optional_afd_config
 
 
@@ -101,6 +106,9 @@ _DEEPSEEK_MODEL_REGISTRATIONS = {
     "DeepseekV2ForCausalLM": (
         "afd_plugin.model_executor.models.deepseek_v2:AFDDeepseekV2ForCausalLM"
     ),
+    "DeepseekV2RoutedExperts": (
+        "afd_plugin.model_executor.models.deepseek_v2:AFDDeepseekV2RoutedExperts"
+    ),
     "DeepseekV3ForCausalLM": (
         "afd_plugin.model_executor.models.deepseek_v2:AFDDeepseekV3ForCausalLM"
     ),
@@ -130,6 +138,15 @@ _QWEN_MODEL_REGISTRATIONS = {
     ),
 }
 
+_GEMMA4_MODEL_REGISTRATIONS = {
+    "Gemma4ForCausalLM": (
+        "afd_plugin.model_executor.models.gemma4:AFDGemma4ForCausalLM"
+    ),
+    "Gemma4RoutedExperts": (
+        "afd_plugin.model_executor.models.gemma4:AFDGemma4RoutedExperts"
+    ),
+}
+
 _QWEN3_5_MODEL_REGISTRATIONS = MappingProxyType(
     {
         "Qwen3_5MoeForConditionalGeneration": (
@@ -138,11 +155,25 @@ _QWEN3_5_MODEL_REGISTRATIONS = MappingProxyType(
     }
 )
 
+# The native DeepSeek-V4.1 implementation is Ascend-only, so the architecture
+# resolves to the NPU adapter. Non-NPU hosts are rejected when the AFD model
+# config is built, before any model module is imported.
+_DEEPSEEK_V41_MODEL_REGISTRATIONS = MappingProxyType(
+    {
+        "DeepseekV41ForCausalLM": (
+            "afd_plugin.model_executor.models.npu.deepseek_v41:"
+            "AFDDeepseekV41ForCausalLM"
+        ),
+    }
+)
+
 _MODEL_REGISTRATIONS = MappingProxyType(
     {
         **_DEEPSEEK_MODEL_REGISTRATIONS,
+        **_GEMMA4_MODEL_REGISTRATIONS,
         **_QWEN_MODEL_REGISTRATIONS,
         **_QWEN3_5_MODEL_REGISTRATIONS,
+        **_DEEPSEEK_V41_MODEL_REGISTRATIONS,
     }
 )
 
@@ -167,6 +198,13 @@ def register_afd() -> None:
         _registered = True
         return
 
+    # CANN can resolve native operators during platform initialization. Make
+    # the private A5 vendor visible before any of the runtime patch imports.
+    prepare_afd_ascend950_vendor()
+
+    from vllm.platforms import current_platform
+
+    device_type = current_platform.device_type
     try:
         from afd_plugin.compat.vllm import assert_vllm_version_supported
 
@@ -178,8 +216,10 @@ def register_afd() -> None:
         )
 
     try:
-        import afd_plugin.compat.patches.async_dp_engine  # noqa: F401
-        import afd_plugin.compat.patches.async_dp_forward_context  # noqa: F401
+        if device_type == "npu":
+            import afd_plugin.compat.patches.async_dp_engine  # noqa: F401
+            import afd_plugin.compat.patches.async_dp_forward_context  # noqa: F401
+
         import afd_plugin.compat.patches.config_validation  # noqa: F401
         import afd_plugin.compat.patches.engine_core  # noqa: F401
     except Exception:
@@ -207,9 +247,7 @@ def register_afd() -> None:
     # EngineCore constructs Ascend schedulers before handshake revalidation or
     # AFD worker startup. Install the namespace factory at plugin registration
     # so direct scheduler calls and already imported aliases accept AFD settings.
-    from vllm.platforms import current_platform
-
-    if current_platform.device_type == "npu":
+    if device_type == "npu":
         from afd_plugin.compat.patches.npu.ascend_config import (
             apply_afd_ascend_config_patch,
         )
@@ -236,6 +274,8 @@ __all__ = [
     "parse_optional_afd_config",
     "__version__",
     "_DEEPSEEK_MODEL_REGISTRATIONS",
+    "_DEEPSEEK_V41_MODEL_REGISTRATIONS",
+    "_GEMMA4_MODEL_REGISTRATIONS",
     "_MODEL_REGISTRATIONS",
     "_QWEN_MODEL_REGISTRATIONS",
     "_QWEN3_5_MODEL_REGISTRATIONS",

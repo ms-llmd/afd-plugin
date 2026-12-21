@@ -135,6 +135,7 @@ def test_parse_async_dp_config_from_async_alias():
     ("connector", "accepted"),
     [
         ("CAMAsyncAFDConnector", True),
+        ("CAMAsyncMegaAFDConnector", True),
         ("AsyncAfdEPConnector", True),
         ("CAMP2pAFDConnector", False),
         ("DeepEPM2NAFDConnector", False),
@@ -256,3 +257,14 @@ def test_compute_hash_changes_for_graph_affecting_fields():
     ffn = AFDConfig(role="ffn")
 
     assert attention.compute_hash() != ffn.compute_hash()
+
+
+@pytest.mark.parametrize(
+    "connector", ["CAMAsyncAFDConnector", "CAMAsyncMegaAFDConnector"]
+)
+def test_async_connectors_enable_independent_dp(connector):
+    source = {"afd": {"connector": connector, "role": "attention", "async": True}}
+    assert parse_afd_config(source).async_dp
+    assert is_afd_async_dp(source)
+    source["afd"]["async"] = False
+    assert not is_afd_async_dp(source)

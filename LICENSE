@@ -203,12 +203,18 @@
 Third-party software notice: Routed-only asynchronous CAM operators
 =================================================================
 
-The imported CAM operator sources under csrc/npu/ascend_kernels/afd_async_*/
-and their adapted PyTorch bindings retain the following license:
+The four Ascend 910C compact dispatch and combine operators under
+csrc/npu/ascend_kernels/, their shared headers marked MIT, and
+csrc/npu/pybind/afd_async_bindings.cpp carry the MIT permission notice
+below. The original sources include the following copyright notice.
+
+Copyright (c) Huawei Technologies Co., Ltd. 2025-2025. All rights reserved.
 
 The MIT License
 
 Copyright (c) 2025 Huawei Technologies Co., Ltd. All rights reserved.
+Copyright (c) 2026 Huawei Technologies Co., Ltd. All rights reserved.
+Copyright contributors to the AFD plugin project
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

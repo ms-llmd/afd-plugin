@@ -11,7 +11,6 @@ import pytest
 
 from afd_plugin.compat import npu as npu_compat
 from afd_plugin.compat.npu import runtime as ascend_runtime
-from afd_plugin.compat.patches.npu import mla_graph
 from afd_plugin.validation import (
     ATTENTION_WORKER_FQCN,
     FFN_WORKER_FQCN,
@@ -26,7 +25,7 @@ from afd_plugin.validation import (
 
 def _install_fake_vllm_config(monkeypatch):
     vllm_module = types.ModuleType("vllm")
-    vllm_module.__dict__["__version__"] = "0.32.0"
+    vllm_module.__dict__["__version__"] = "0.34.0"
     config_package = types.ModuleType("vllm.config")
     config_module = types.ModuleType("vllm.config.vllm")
     engine_package = types.ModuleType("vllm.engine")
@@ -272,7 +271,6 @@ def _install_fake_npu_config(monkeypatch):
     monkeypatch.setitem(sys.modules, "vllm_ascend", fake_package)
     monkeypatch.setitem(sys.modules, "vllm_ascend.platform", fake_platform)
     sys.modules["vllm.platforms"].__dict__["current_platform"] = NPUPlatform
-    monkeypatch.setattr(mla_graph, "apply_afd_mla_graph_patch", lambda: True)
     monkeypatch.setattr(ascend_runtime, "_PATCHES_APPLIED", False)
     return arg_utils_module, NPUPlatform, events
 
@@ -295,7 +293,7 @@ def _cuda_case(
 ):
     engine_args.setdefault("active", True)
     if version is None:
-        version = "0.32.0"
+        version = "0.34.0"
     return pytest.param(
         platform,
         version,
@@ -316,7 +314,7 @@ def _cuda_case(
         _cuda_case("afd-auto-ffn", role="ffn", worker=FFN_WORKER_FQCN),
         _cuda_case(
             "vllm-dev-checkout",
-            version="0.32.0.dev14230+g5df63a7",
+            version="0.34.0.dev14230+g62d4bc3c",
             worker=ATTENTION_WORKER_FQCN,
         ),
         _cuda_case(
@@ -484,3 +482,77 @@ def test_config_validation_restores_npu_snapshot_when_platform_update_fails(
     assert cfg.parallel_config.ubatch_size == 2
     assert cfg.parallel_config.all2all_backend == "allgather_reducescatter"
     assert args.all2all_backend == "allgather_reducescatter"
+
+
+@pytest.mark.vllm_runtime
+@pytest.mark.parametrize(
+    "connector,image_limit,lora,rejection",
+    [
+        ("CAMAsyncMegaAFDConnector", 0, False, None),
+        ("CAMAsyncMegaAFDConnector", 1, False, "multimodal models"),
+        ("CAMP2pAFDConnector", 0, False, "prefill context parallelism"),
+        ("CAMAsyncMegaAFDConnector", 0, True, "with LoRA"),
+    ],
+)
+def test_v41_dbo_revalidation_uses_native_runner_checks(
+    monkeypatch, connector, image_limit, lora, rejection
+):
+    native = pytest.importorskip("vllm.config.vllm")
+    # Run the pinned validator that rejects PCP/multimodal DBO. Isolate the
+    # rest of engine startup so the test needs neither weights nor an NPU.
+    config = object.__new__(native.VllmConfig)
+    config.model_config = SimpleNamespace(
+        hf_text_config=SimpleNamespace(model_type="deepseek_v41"),
+        enforce_eager=True,
+        is_encoder_decoder=False,
+        is_multimodal_model=True,
+        is_hybrid=False,
+        multimodal_config=SimpleNamespace(
+            get_limit_per_prompt=lambda modality: image_limit,
+            enable_mm_embeds=False,
+            mm_encoder_only=False,
+        ),
+    )
+    config.parallel_config = SimpleNamespace(
+        use_ubatching=True,
+        prefill_context_parallel_size=2,
+        pipeline_parallel_size=1,
+        distributed_executor_backend="mp",
+        all2all_backend="flashinfer_all2allv",
+    )
+    config.lora_config = object() if lora else None
+    config.compilation_config = SimpleNamespace(
+        cudagraph_mode=native.CUDAGraphMode.NONE
+    )
+    config.additional_config = {
+        "afd": {
+            "role": "attention",
+            "connector": connector,
+            "async": connector == "CAMAsyncMegaAFDConnector",
+        }
+    }
+    _install_fake_vllm_config(monkeypatch)
+    _set_fake_platform(is_cuda=False, device_type="npu")
+    monkeypatch.setattr(
+        native,
+        "current_platform",
+        SimpleNamespace(uses_standalone_cpu_model_runner=lambda: False),
+    )
+    monkeypatch.setattr(
+        npu_compat, "apply_afd_ascend_config_patch_if_needed", lambda: None
+    )
+    patch = _load_patch_module()
+    monkeypatch.setattr(
+        patch,
+        "_original_vllm_config_post_init",
+        native.VllmConfig._validate_model_runner,
+    )
+    for _ in range(2):
+        if rejection:
+            with pytest.raises(ValueError, match=rejection):
+                patch.__post_init__(config)
+        else:
+            patch.__post_init__(config)
+        assert config.parallel_config.all2all_backend == "flashinfer_all2allv"
+        assert "_get_dbo_unsupported_features" not in vars(config)
+        assert "_resolve_and_verify_engram_config" not in vars(config)

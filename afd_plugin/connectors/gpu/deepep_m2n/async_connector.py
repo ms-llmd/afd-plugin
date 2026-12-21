@@ -61,7 +61,7 @@ from afd_plugin.connectors.gpu.deepep_m2n.connector import (
     StagePlan,
     resolve_capacity_tokens_per_rank,
 )
-from afd_plugin.connectors.metadata import FFNLocalExperts
+from afd_plugin.connectors.metadata import ExpertsSpec
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -208,7 +208,7 @@ class AsyncAfdEPConnector(DeepEPM2NAFDConnector):
         self,
         *,
         moe_layer_indices: Sequence[int] | None = None,
-        local_experts: Mapping[int, FFNLocalExperts] | None = None,
+        experts_spec: ExpertsSpec | None = None,
     ) -> None:
         if self._async and moe_layer_indices is None:
             raise ValueError(
@@ -217,7 +217,7 @@ class AsyncAfdEPConnector(DeepEPM2NAFDConnector):
             )
         was_initialized = self.is_initialized
         super().init_afd_connector(
-            moe_layer_indices=moe_layer_indices, local_experts=local_experts
+            moe_layer_indices=moe_layer_indices, experts_spec=experts_spec
         )
         if not self._async or was_initialized:
             return

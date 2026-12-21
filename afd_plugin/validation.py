@@ -13,6 +13,7 @@ from afd_plugin.config import (
     ASYNC_AFDEP_CONNECTOR,
     CAMP2P_CONNECTOR,
     DEEPEP_M2N_CONNECTORS,
+    MEGA_CONNECTOR,
     AFDConfig,
     parse_afd_config,
 )
@@ -55,9 +56,21 @@ ATTENTION_ROUTING_MODEL_ARCHITECTURES: Final[tuple[str, ...]] = (
     "Qwen3MoeForCausalLM",
     "Qwen3MoeRoutedExperts",
     "DeepseekV2ForCausalLM",
+    "DeepseekV2RoutedExperts",
+    "Gemma4ForCausalLM",
+    "Gemma4RoutedExperts",
+    "Qwen3_5MoeForConditionalGeneration",
+    "DeepseekV4ForCausalLM",
 )
 # Models validated with AsyncAfdEPConnector in async mode.
 ASYNC_AFDEP_MODEL_ARCHITECTURES: Final[tuple[str, ...]] = ("Qwen3MoeForCausalLM",)
+# Routing models whose MoE block has no sequence-parallel split under AFD (AFD
+# pins DeepSeek-V4's off; Gemma 4's has none), so every Attention TP rank would
+# send all the tokens: Attention must run TP1. Values name the model in errors.
+ATTENTION_TP1_MODEL_ARCHITECTURES: Final[dict[str, str]] = {
+    "DeepseekV4ForCausalLM": "DeepSeek-V4",
+    "Gemma4ForCausalLM": "Gemma 4",
+}
 
 
 CAM_MAX_RECEIVE_TOKENS = 262144
@@ -85,6 +98,15 @@ def cam_receive_capacity() -> int:
     return capacity
 
 
+def is_v41_mega_attention(config: VllmConfig, afd: AFDConfig | None) -> bool:
+    if afd is None or afd.connector != MEGA_CONNECTOR or afd.role != "attention":
+        return False
+    return (
+        getattr(config.model_config.hf_text_config, "model_type", None)
+        == "deepseek_v41"
+    )
+
+
 def validate_no_pp_or_cp(vllm_config: VllmConfig) -> None:
     parallel = vllm_config.parallel_config
     if (
@@ -102,10 +124,14 @@ def validate_afd_world_size(vllm_config: VllmConfig, afd_config: AFDConfig) -> N
         if afd_config.is_attention_server
         else afd_config.num_ffn_ranks
     )
-    distributed = parallel.data_parallel_size * parallel.tensor_parallel_size
+    distributed = (
+        parallel.data_parallel_size
+        * parallel.tensor_parallel_size
+        * parallel.prefill_context_parallel_size
+    )
     if configured != distributed:
         raise RuntimeError(
-            f"AFD ModelRunnerV2 {afd_config.role} ranks must match DP * TP: "
+            f"AFD ModelRunnerV2 {afd_config.role} ranks must match DP * TP * PCP: "
             f"configured={configured}, distributed={distributed}",
         )
 
@@ -114,6 +140,7 @@ def validate_async_cam_attention_graph(vllm_config: VllmConfig) -> None:
     """Validate AFD dependencies for native Async CAM Attention graphs."""
     model = vllm_config.model_config
     parallel = vllm_config.parallel_config
+    # Ascend exposes the MRV2 selection through its VllmConfig platform patch.
     if (
         not vllm_config.use_v2_model_runner
         or model.hf_text_config.model_type != "deepseek_v4"
@@ -169,10 +196,11 @@ def validate_gpu_model_runner_v2_config(
     For the FFN role they validate only the paired deployment and the
     ``Worker.init_device`` construction seam; ``GPUFFNModelRunner`` remains
     connector-driven and does not implement native ModelRunnerV2 execution.
-    """
 
-    if not vllm_config.use_v2_model_runner:
-        raise RuntimeError("AFD GPU requires ModelRunnerV2")
+    Model Runner V1 no longer needs a check here: vLLM 0.34 removed it, and its
+    ``EngineArgs.create_engine_config`` rejects a leftover
+    ``VLLM_USE_V2_MODEL_RUNNER`` that is not ``1`` before either AFD entry runs.
+    """
 
     afd_config = parse_afd_config(vllm_config, expected_role=expected_role)
     if device_type != "cuda" or afd_config.connector not in GPU_MRV2_CONNECTORS:
@@ -209,6 +237,16 @@ def validate_gpu_model_runner_v2_config(
                 f"{afd_config.connector} supports only "
                 f"{ATTENTION_ROUTING_MODEL_ARCHITECTURES}, got {architectures}"
             )
+        # The models check this too, but only after distributed init.
+        for architecture in architectures:
+            model = ATTENTION_TP1_MODEL_ARCHITECTURES.get(
+                architecture.removeprefix("AFD")
+            )
+            if model is not None and parallel.tensor_parallel_size != 1:
+                raise RuntimeError(
+                    f"AFD {model} with {afd_config.connector} requires "
+                    "tensor_parallel_size=1"
+                )
     if afd_config.connector == ASYNC_AFDEP_CONNECTOR and afd_config.async_dp:
         _validate_async_afdep(vllm_config, afd_config)
     validate_no_pp_or_cp(vllm_config)
@@ -248,12 +286,17 @@ def validate_npu_model_runner_v2_config(
 ) -> None:
     """Validate the supported Ascend NPU ModelRunnerV2 deployment."""
 
+    # Check the MRV2 selection supplied by the Ascend platform patch.
     if not vllm_config.use_v2_model_runner:
         raise RuntimeError("AFD NPU requires ModelRunnerV2")
     afd_config = parse_afd_config(vllm_config, expected_role=expected_role)
     if device_type != "npu":
         raise RuntimeError("AFD NPU ModelRunnerV2 requires NPU")
-    if afd_config.connector not in (AFD_ASYNC_CONNECTOR, CAMP2P_CONNECTOR):
+    if afd_config.connector not in (
+        AFD_ASYNC_CONNECTOR,
+        CAMP2P_CONNECTOR,
+        MEGA_CONNECTOR,
+    ):
         raise RuntimeError(
             "AFD NPU ModelRunnerV2 requires either synchronous CAMP2pAFDConnector "
             "or Async CAM",
@@ -262,7 +305,13 @@ def validate_npu_model_runner_v2_config(
     # live in feature_validation and run from both workers before this point.
 
     parallel = vllm_config.parallel_config
-    validate_no_pp_or_cp(vllm_config)
+    if not is_v41_mega_attention(vllm_config, afd_config):
+        validate_no_pp_or_cp(vllm_config)
+    elif (
+        parallel.pipeline_parallel_size != 1
+        or parallel.decode_context_parallel_size != 1
+    ):
+        raise RuntimeError("DeepSeek V4.1 Mega requires PP1 and DCP1")
     validate_afd_world_size(vllm_config, afd_config)
     if (
         not parallel.enable_expert_parallel
@@ -304,6 +353,17 @@ def validate_npu_model_runner_v2_config(
                 )
             if parallel.tensor_parallel_size != 1:
                 raise RuntimeError("Async FFN FULL requires F TP=1")
+    elif afd_config.connector == MEGA_CONNECTOR:
+        if (
+            not afd_config.async_dp
+            or not vllm_config.model_config.enforce_eager
+            or not afd_config.compute_gate_on_attention
+        ):
+            raise RuntimeError(
+                "Mega requires eager execution, async DP and Attention routing"
+            )
+        if uses_dbo and not afd_config.is_attention_server:
+            raise RuntimeError("Mega DBO/ubatching requires the Attention role")
     else:
         if (
             uses_dbo

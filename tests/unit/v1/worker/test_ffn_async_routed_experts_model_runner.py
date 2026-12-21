@@ -27,6 +27,9 @@ try:
     from afd_plugin.v1.worker import (  # noqa: E402
         ffn_async_routed_experts_model_runner as runner_module,
     )
+    from afd_plugin.v1.worker import (  # noqa: E402
+        ffn_routed_experts_model_runner as routed_module,
+    )
 finally:
     uninstall_fake_afdep()
 
@@ -40,6 +43,7 @@ def _runner(log: list, *, use_cuda_graph: bool, stop_step: int | None = None):
     connector = object.__new__(AsyncAfdEPConnector)
     connector._stop_step = stop_step
     connector._ffn_steps_done = 0
+    connector._combine_sm_handoff = False
 
     def recv_attn_output(ubatch_idx):
         log.append(f"D{ubatch_idx}")
@@ -56,14 +60,13 @@ def _runner(log: list, *, use_cuda_graph: bool, stop_step: int | None = None):
     runner.device = torch.device("cpu")
     runner.use_cuda_graph = use_cuda_graph
     runner.moe_layer_indices = MOE_LAYERS
-    runner.local_experts = {
-        layer: SimpleNamespace(weights=None) for layer in MOE_LAYERS
-    }
+    runner.vllm_config = None
+    runner.experts = SimpleNamespace(layer=lambda layer_idx: None)
     runner._cuda_graphs = {}
     runner._graph_memory_pool = None
     runner._first_step = True
     runner._steps_done = 0
-    runner._stage_ids = LANES
+    runner._stage_ids = list(LANES)
     return runner
 
 
@@ -83,10 +86,9 @@ def cpu_graphs(monkeypatch):
         torch.cuda, "graph", lambda graph, pool=None: contextlib.nullcontext()
     )
     monkeypatch.setattr(
-        runner_module, "graph_capture", lambda device: contextlib.nullcontext()
-    )
-    monkeypatch.setattr(
-        runner_module, "set_cudagraph_capturing_enabled", lambda enabled: None
+        routed_module,
+        "set_forward_context",
+        lambda **kwargs: contextlib.nullcontext(),
     )
     return graphs
 

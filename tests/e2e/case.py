@@ -47,9 +47,10 @@ class FfnService:
     """The FFN role runs the standalone FFN service instead of ``vllm serve``.
 
     ``torchrun -m afd_plugin.ffn_faas serve --backend <backend>`` starts one
-    process per FFN rank on the local host. Attention launches unchanged. The
-    service reports per-rank readiness on its management endpoint and must
-    stop cleanly: ``/stop`` on every rank while idle, then Attention.
+    process per FFN rank on each host that holds FFN ranks. Attention launches
+    unchanged. The service reports per-rank readiness on its management
+    endpoint and must stop cleanly: ``/stop`` on every rank while idle, then
+    Attention.
     """
 
     backend: str
@@ -65,6 +66,8 @@ class Role:
     execution: str = EXECUTION_EAGER
     dbo: DboConfig | None = None
     vllm_args: tuple[str, ...] = ()
+    # Set only in this role's processes.
+    environment: tuple[tuple[str, str], ...] = ()
     additional_config: tuple[tuple[str, bool], ...] = ()
     compilation_config: tuple[tuple[str, str | int | tuple[int, ...]], ...] = ()
     data_parallel_rpc_port: int | None = None
@@ -103,7 +106,7 @@ class Deployment:
     max_num_seqs: int | None = None
     max_num_batched_tokens: int | None = None
     compute_gate_on_attention: bool = False
-    connector_extra_config: tuple[tuple[str, int], ...] = ()
+    connector_extra_config: tuple[tuple[str, str | int], ...] = ()
     pin_attention_address: bool = False
     compilation_config: tuple[tuple[str, str | tuple[int, ...]], ...] = ()
     shutdown_timeout_s: int = DEFAULT_SHUTDOWN_TIMEOUT_S
@@ -219,6 +222,7 @@ class Case:
     common_vllm_args: tuple[str, ...] = ()
     worker_extension: str | None = None
     worker_environment: tuple[tuple[str, str], ...] = ()
+    require_graceful_shutdown: bool = False
 
     def __post_init__(self) -> None:
         if not self.id or not self.phases:

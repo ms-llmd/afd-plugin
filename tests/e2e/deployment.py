@@ -44,8 +44,11 @@ MRV2_EVIDENCE_PREFIX = "AFD E2E execution: "
 NPU_ASYNC_PROCESS_KILL_TIMEOUT_S = 120
 DECODE_GRAPH_COMPILATION_CONFIG = {"cudagraph_mode": "FULL_DECODE_ONLY"}
 # The standalone FFN service's torchrun (F-only) world listens next to the AFD
-# rendezvous port; its rank r management endpoint is the FFN API port + r.
+# rendezvous port.
 FFN_SERVICE_MASTER_PORT_OFFSET = 1
+# Attention, the FFN API, prefill and the PD proxy listen on the API port base
+# + 0..3; the FFN service ranks report on consecutive ports after them.
+FFN_SERVICE_STATUS_PORT_OFFSET = 4
 FFN_SERVICE_STATUS_FILE = "ffn-service.json"
 FFN_SERVICE_HTTP_TIMEOUT_S = 5
 FFN_SERVICE_PROCESS_KILL_TIMEOUT_S = 120
@@ -58,6 +61,7 @@ CONNECTOR_PROTOCOLS = (
     ("gpu", "DeepEPM2NAFDConnector", ("ffn", "attention")),
     ("npu", "CAMP2pAFDConnector", ("ffn", "attention")),
     ("npu", "CAMAsyncAFDConnector", ("attention", "ffn")),
+    ("npu", "CAMAsyncMegaAFDConnector", ("attention", "ffn")),
 )
 DEPLOYMENT_ARGUMENTS = frozenset(
     (
@@ -224,7 +228,7 @@ class ResolvedDeployment:
             "num_attention_ranks": profile.attention.rank_count,
             "num_ffn_ranks": profile.ffn.rank_count,
         }
-        if profile.connector == "CAMAsyncAFDConnector":
+        if profile.connector in ("CAMAsyncAFDConnector", "CAMAsyncMegaAFDConnector"):
             afd["async"] = True
         if profile.compute_gate_on_attention:
             afd["compute_gate_on_attention"] = True
@@ -233,6 +237,22 @@ class ResolvedDeployment:
         if profile.ffn_service is not None:
             afd["afd_process_group_timeout_s"] = profile.ffn_service.afd_timeout_s
         return afd
+
+    @property
+    def ffn_slot(self) -> RoleSlot | None:
+        return next((slot for slot in self.slots if slot.role == FFN_ROLE), None)
+
+    @property
+    def ffn_service_ranks(self) -> range:
+        """Global ranks of the FFN service processes this host runs."""
+        ffn = self.case.deployment.ffn
+        assert ffn is not None
+        if not self.slots:
+            return range(ffn.rank_count)
+        slot = self.ffn_slot
+        if slot is None:
+            return range(0)
+        return range(slot.dp_start_rank, slot.dp_start_rank + slot.dp_size_local)
 
     def ffn_service_command(self, *, probe: bool = False) -> list[str]:
         """``torchrun`` command of the standalone FFN service on this host.
@@ -244,18 +264,35 @@ class ResolvedDeployment:
         whose control payloads drive every FFN step and graph capture.
         With ``probe``, the ranks run the MRV2 probe entry instead of the
         plain module, so graph/DBO checks see FFN evidence.
+
+        With pod slots, this pod's FFN ranks form one ``torchrun`` node. Node
+        0, the first pod holding FFN ranks, hosts the F-only world and the M2N
+        rendezvous.
         """
         profile = self.case.deployment
         service, ffn = profile.ffn_service, profile.ffn
         assert service is not None and ffn is not None
         env = self.environment
+        slot = self.ffn_slot
+        placement = (
+            [
+                f"--nproc-per-node={ffn.rank_count}",
+                "--nnodes=1",
+                f"--master-addr={env.afd_host}",
+            ]
+            if slot is None
+            else [
+                f"--nproc-per-node={len(slot.devices)}",
+                f"--nnodes={slot.role_pod_count}",
+                f"--node-rank={slot.role_pod_rank}",
+                f"--master-addr={slot.dp_address}",
+            ]
+        )
         cmd = [
             sys.executable,
             "-m",
             "torch.distributed.run",
-            f"--nproc-per-node={ffn.rank_count}",
-            "--nnodes=1",
-            f"--master-addr={env.afd_host}",
+            *placement,
             f"--master-port={env.afd_port + FFN_SERVICE_MASTER_PORT_OFFSET}",
             "-m",
             FFN_SERVICE_PROBE_MODULE if probe else FFN_SERVICE_MODULE,
@@ -271,7 +308,7 @@ class ResolvedDeployment:
             "--additional-config",
             json.dumps(
                 {
-                    "afd": self.afd_config(FFN_ROLE, None),
+                    "afd": self.afd_config(FFN_ROLE, slot),
                     **dict(ffn.additional_config),
                 },
                 separators=(",", ":"),
@@ -298,9 +335,21 @@ class ResolvedDeployment:
         cmd.extend(ffn.vllm_args)
         return cmd
 
-    def ffn_service_status_port(self, rank: int) -> int:
-        """Management port of one FFN service rank (the FFN API port + rank)."""
-        return self.environment.api_port_base + 1 + rank
+    def ffn_service_status_port(self, local_rank: int) -> int:
+        """Management port of one FFN service rank on this host.
+
+        The service adds its local rank to one ``--status-port``, so the ranks
+        need consecutive ports: the first block past the API role ports that
+        also misses the AFD rendezvous port and the ``torchrun`` port next to
+        it.
+        """
+        env = self.environment
+        assert self.case.deployment.ffn is not None
+        first = env.api_port_base + FFN_SERVICE_STATUS_PORT_OFFSET
+        past_rendezvous = env.afd_port + FFN_SERVICE_MASTER_PORT_OFFSET + 1
+        if env.afd_port - self.case.deployment.ffn.rank_count < first < past_rendezvous:
+            first = past_rendezvous
+        return first + local_rank
 
     @property
     def ffn_service_status_file(self) -> Path:
@@ -370,12 +419,8 @@ def resolve(
         profile.backend != "npu" or profile.connector != "CAMAsyncAFDConnector"
     ):
         raise ValueError("legacy NPU async cleanup requires the NPU async CAM protocol")
-    if profile.ffn_service is not None and (profile.ffn is None or slots):
-        raise ValueError("the FFN service runs a local FFN role on one host")
-    if profile.ffn_service is not None and profile.prefill is not None:
-        # FFN service rank r reports on api_port_base + 1 + r, which overlaps
-        # the prefill (+2) and PD proxy (+3) ports.
-        raise ValueError("the FFN service cannot run with a prefill role")
+    if profile.ffn_service is not None and profile.ffn is None:
+        raise ValueError("the FFN service needs an FFN role")
     if any(role.uses_graph for _, role in profile.roles) and (
         profile.cudagraph_capture_size is None or profile.cudagraph_capture_size < 1
     ):
@@ -483,9 +528,9 @@ class ServiceDeployment:
                 f"FFN service ranks {sorted(pending)} were not ready: {last_error}"
             )
 
-    def ffn_service_url(self, rank: int, path: str) -> str:
+    def ffn_service_url(self, local_rank: int, path: str) -> str:
         env = self.resolved.environment
-        port = self.resolved.ffn_service_status_port(rank)
+        port = self.resolved.ffn_service_status_port(local_rank)
         return f"http://{env.api_host}:{port}{path}"
 
     def finish(self) -> None:
@@ -497,32 +542,50 @@ class ServiceDeployment:
         launcher must exit 0 and every rank must report ``stopped`` with
         released resources. Other deployments stop in ``close``.
         """
-        profile = self.resolved.case.deployment
-        service = profile.ffn_service
-        if service is None:
+        if self.resolved.case.deployment.ffn_service is None:
             return
-        assert profile.ffn is not None
-        for rank in range(profile.ffn.rank_count):
+        self.request_ffn_service_stop()
+        self.complete_ffn_service_stop()
+
+    def request_ffn_service_stop(self) -> None:
+        """``/stop`` the FFN service ranks on this host.
+
+        Across pods, every pod requests this before any pod stops Attention.
+        """
+        for local_rank in range(len(self.resolved.ffn_service_ranks)):
             request = urllib.request.Request(
-                self.ffn_service_url(rank, "/stop"), method="POST"
+                self.ffn_service_url(local_rank, "/stop"), method="POST"
             )
             with urllib.request.urlopen(request, timeout=FFN_SERVICE_HTTP_TIMEOUT_S):
                 pass
-        failures = terminate_process_groups(
-            [self.processes_by_role[ATTENTION_ROLE]],
-            termination_timeout_s=profile.termination_timeout_s,
-            poll_interval_s=PROCESS_POLL_INTERVAL_S,
-            reap_timeout_s=PROCESS_REAP_TIMEOUT_S,
-        )
-        if failures:
-            raise RuntimeError("; ".join(failures))
-        returncode = self.processes_by_role[FFN_ROLE].wait(
-            timeout=service.stop_timeout_s
-        )
+
+    def complete_ffn_service_stop(self) -> None:
+        """Stop Attention on this host, then check this host's FFN service.
+
+        Its launcher must exit 0, and every rank must report ``stopped`` with
+        released resources.
+        """
+        profile = self.resolved.case.deployment
+        service = profile.ffn_service
+        assert service is not None
+        attention = self.processes_by_role.get(ATTENTION_ROLE)
+        if attention is not None:
+            failures = terminate_process_groups(
+                [attention],
+                termination_timeout_s=profile.termination_timeout_s,
+                poll_interval_s=PROCESS_POLL_INTERVAL_S,
+                reap_timeout_s=PROCESS_REAP_TIMEOUT_S,
+            )
+            if failures:
+                raise RuntimeError("; ".join(failures))
+        launcher = self.processes_by_role.get(FFN_ROLE)
+        if launcher is None:
+            return
+        returncode = launcher.wait(timeout=service.stop_timeout_s)
         if returncode != 0:
             raise RuntimeError(f"FFN service exited with {returncode}")
         status_file = self.resolved.ffn_service_status_file
-        for rank in range(profile.ffn.rank_count):
+        for rank in self.resolved.ffn_service_ranks:
             rank_file = status_file.with_name(f"{status_file.stem}-rank-{rank}.json")
             status = json.loads(rank_file.read_text())
             if status["phase"] != "stopped" or status["resources_released"] is not True:
@@ -578,6 +641,8 @@ class ServiceDeployment:
             process_env.update(dict(resolved.case.worker_environment))
         else:
             process_env.update(self.probe_environment)
+        role_spec = dict(resolved.case.deployment.roles)[role]
+        process_env.update(dict(role_spec.environment))
         inherited = process_env.get("PYTHONPATH", "")
         process_env["PYTHONPATH"] = os.pathsep.join(
             path for path in (str(REPO_ROOT), inherited) if path

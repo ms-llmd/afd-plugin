@@ -4,12 +4,12 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
-from vllm.compilation.monitor import set_cudagraph_capturing_enabled
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.config import update_config as update_vllm_config
 from vllm.distributed.parallel_state import get_world_group, graph_capture
@@ -49,6 +49,8 @@ if TYPE_CHECKING:
     from vllm.sequence import IntermediateTensors
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
+
+logger = logging.getLogger(__name__)
 
 
 class GPUFFNModelRunner:
@@ -132,7 +134,7 @@ class GPUFFNModelRunner:
     def profile_run(self) -> None:
         pass
 
-    # Patch reason: vLLM 0.32.0 Worker.determine_available_memory calls
+    # Patch reason: vLLM 0.34.0 Worker.determine_available_memory calls
     # ``self.model_runner.profile_cudagraph_memory()`` on CUDA when the compile
     # config enables CUDA graphs (gpu_worker.py), and GPUFFNModelRunner does
     # not inherit that method from any native runner.
@@ -140,13 +142,21 @@ class GPUFFNModelRunner:
     # engine's memory planning is unchanged. The FFN runner captures its graphs
     # lazily from the connector loop after memory profiling, into its own
     # graph pool, so no graph memory belongs in the profiling estimate.
-    # Signature: matches vLLM v0.32.0 GPUModelRunner.profile_cudagraph_memory
+    # Signature: matches vLLM v0.34.0 GPUModelRunner.profile_cudagraph_memory
     # exactly: (self) -> int; 0 mirrors the upstream NONE-mode early return.
-    # Upstream: vLLM v0.32.0, vllm/v1/worker/gpu/model_runner.py,
+    # Upstream: vLLM v0.34.0, vllm/v1/worker/gpu/model_runner.py,
     # GPUModelRunner.profile_cudagraph_memory; commit
-    # 5df63a7203cdb9328d824a27b682e77c7b9928be.
+    # 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca.
     def profile_cudagraph_memory(self) -> int:
         return 0
+
+    def reset_mm_cache(self) -> None:
+        """Accept the worker startup multimodal-cache reset.
+
+        AFD FFN runners do not allocate vLLM's multimodal budget or late
+        interaction state, so there is no cache to release.
+        """
+        return None
 
     def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
         return {}
@@ -286,10 +296,8 @@ class GPUFFNModelRunner:
         # The wire slot carries one payload: either token ids or Attention-side
         # routing. Routing wins when the model declares it, because a sync
         # gate-on-Attention model does not need ids on the FFN side at all.
-        recv_routing = getattr(model, "afd_requires_attention_routing", False)
-        recv_input_ids = (
-            False if recv_routing else getattr(model, "afd_requires_input_ids", False)
-        )
+        recv_routing = model.afd_requires_attention_routing
+        recv_input_ids = False if recv_routing else model.afd_requires_input_ids
         with _ffn_forward_context(self.vllm_config) as forward_context:
             for layer_idx in layer_indices:
                 uses_remote_experts = layer_idx in experts_layer_indices
@@ -401,9 +409,26 @@ class GPUFFNModelRunner:
             setattr(self, config_name, updated_config)
 
     def reload_weights(self) -> None:
+        """Reload the weights and drop the captured CUDA graphs.
+
+        The graphs hold the old weight and workspace addresses; later steps
+        run eagerly.
+        """
         if self.model is None:
             raise RuntimeError("Cannot reload weights before model is loaded")
+        self._reset_cuda_graphs()
         self.load_model()
+
+    def _reset_cuda_graphs(self) -> None:
+        if self._cuda_graphs:
+            logger.warning(
+                "Reloading weights drops %d captured FFN CUDA graphs; the "
+                "affected steps run eagerly",
+                len(self._cuda_graphs),
+            )
+        for graph_info in self._cuda_graphs.values():
+            graph_info["graph"].reset()
+        self._cuda_graphs.clear()
 
     def _dummy_run(
         self,
@@ -462,33 +487,29 @@ class GPUFFNModelRunner:
         if self._graph_memory_pool is None:
             self._graph_memory_pool = torch.cuda.graph_pool_handle()
 
-        set_cudagraph_capturing_enabled(True)
-        try:
-            with graph_capture(device=self.device):
-                if is_warmup:
-                    cast(
-                        AFDControlPlane, self.connector.control_plane
-                    ).update_state_from_dp_metadata(
-                        _make_dp_metadata_payload(
-                            dp_metadata_list,
-                            is_graph_capturing=False,
-                            is_warmup=True,
-                        ),
-                    )
-                    self._ffn_forward(
-                        dp_metadata_list=dp_metadata_list,
+        with graph_capture(device=self.device):
+            if is_warmup:
+                cast(
+                    AFDControlPlane, self.connector.control_plane
+                ).update_state_from_dp_metadata(
+                    _make_dp_metadata_payload(
+                        dp_metadata_list,
                         is_graph_capturing=False,
                         is_warmup=True,
-                        update_connector_state=False,
-                    )
-                else:
-                    self._dummy_run(
-                        cudagraph_runtime_mode=CUDAGraphMode.FULL,
-                        dp_metadata_list=dp_metadata_list,
-                        is_attn_graph_capturing=is_attn_graph_capturing,
-                    )
-        finally:
-            set_cudagraph_capturing_enabled(False)
+                    ),
+                )
+                self._ffn_forward(
+                    dp_metadata_list=dp_metadata_list,
+                    is_graph_capturing=False,
+                    is_warmup=True,
+                    update_connector_state=False,
+                )
+            else:
+                self._dummy_run(
+                    cudagraph_runtime_mode=CUDAGraphMode.FULL,
+                    dp_metadata_list=dp_metadata_list,
+                    is_attn_graph_capturing=is_attn_graph_capturing,
+                )
 
         end_free_gpu_memory = torch.cuda.mem_get_info()[0]
         cuda_graph_size = start_free_gpu_memory - end_free_gpu_memory
@@ -529,15 +550,13 @@ class GPUFFNModelRunner:
     # portable subset; the FFN runner owns no KV caches or attention groups)
     # and then close AFD-owned profiler and connector resources.
     # Signature: matches GPUModelRunner.shutdown; no added parameters.
-    # Upstream: vLLM v0.32.0, vllm/v1/worker/gpu_model_runner.py
-    # Commit: 5df63a7203cdb9328d824a27b682e77c7b9928be
+    # Upstream: vLLM v0.34.0, vllm/v1/worker/gpu/model_runner.py
+    # Commit: 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
     def shutdown(self) -> None:
         # ### PATCH START: release native-equivalent and AFD-owned GPU state.
         stop_afd_gpu_profiler(self.prof)
         try:
-            for graph_info in self._cuda_graphs.values():
-                graph_info["graph"].reset()
-            self._cuda_graphs.clear()
+            self._reset_cuda_graphs()
             self._graph_memory_pool = None
             self.vllm_config.compilation_config.static_forward_context.clear()
             self.model = None

@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import threading
 from collections import deque
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -34,7 +34,6 @@ from afd_plugin.v1.worker.ffn_model_runner import (  # noqa: E402
     _set_moe_layer_index,
 )
 from afd_plugin.v1.worker.ffn_worker import AFDFFNWorker  # noqa: E402
-from tests.unit.fakes.connector import ConnectorDrivenConnector  # noqa: E402
 from tests.unit.fakes.dp_metadata import (  # noqa: E402
     DPMetadataValues as _FakeDPMetadata,
 )
@@ -171,6 +170,11 @@ def test_native_weight_update_finishes_without_ffn_lora_state(monkeypatch):
     worker.vllm_config = SimpleNamespace()
     worker._weight_update_active = True
     worker._weight_update_is_draft = False
+    # vLLM 0.34 lends KV cache space to a weight update through an ExitStack
+    # created in the native __init__; finish_weight_update closes it.
+    worker._weight_update_kv_cache_loan = ExitStack()
+    # The native session bookkeeping the same __init__ owns.
+    worker._incomplete_weight_updates = set()
     worker.weight_transfer_engine = SimpleNamespace(
         finish_weight_update=lambda: events.append("finish"),
         reset_weight_update_target=lambda: events.append("reset_target"),
@@ -241,6 +245,9 @@ class _ConnectorDrivenFakeConnector(_FakeConnector):
 
 
 class _FakeModel:
+    afd_requires_input_ids = False
+    afd_requires_attention_routing = False
+
     def get_experts_layer_indices(self):
         return ()
 
@@ -347,7 +354,6 @@ def test_v2_ffn_runner_keeps_hidden_state_only_connector_contract():
 
     runner.execute_model(dp_metadata_list={0: _FakeDPMetadata([1])})
 
-    assert not getattr(model, "afd_requires_input_ids", False)
     assert runner.connector.recv_input_ids == [False]
     assert runner.connector.ffn_outputs == [("v2-hidden", metadata)]
 
@@ -356,6 +362,7 @@ def test_ffn_runner_forwards_payload_input_ids_to_model():
     class _InputIdsModel:
         get_experts_layer_indices = _FakeModel.get_experts_layer_indices
         afd_requires_input_ids = True
+        afd_requires_attention_routing = False
 
         def __init__(self):
             self.calls = []
@@ -675,6 +682,14 @@ def test_ffn_runner_profiles_zero_cudagraph_memory():
     assert GPUFFNModelRunner.profile_cudagraph_memory(runner) == 0
 
 
+def test_ffn_runner_accepts_startup_mm_cache_reset():
+    """Native Worker.reset_mm_cache forwards the startup utility RPC to the
+    runner; AFD FFN runners have no multimodal cache state."""
+
+    runner = object.__new__(GPUFFNModelRunner)
+    assert GPUFFNModelRunner.reset_mm_cache(runner) is None
+
+
 def test_ffn_runner_replays_cuda_graph_when_key_exists():
     runner = _runner_with_connector_and_model(_FakeModel())
     runner.use_cuda_graph = True
@@ -723,6 +738,46 @@ def test_ffn_runner_cuda_graph_miss_falls_back_to_eager():
     assert runner.connector.ffn_outputs == [
         ("ffn(hidden, layer=0)", metadata),
     ]
+
+
+def test_ffn_runner_runs_eagerly_after_a_weight_reload(monkeypatch):
+    """A weight reload drops the CUDA graphs captured before it: a step
+    Attention replays then runs eagerly on the reloaded weights.
+
+    Why: captured graphs hold the old weights' and experts' workspace
+    addresses, which the reload may free; a replay would read freed memory.
+    """
+    model = _FakeModel()
+    runner = _runner_with_connector_and_model(model)
+    runner.use_cuda_graph = True
+    runner.load_config = SimpleNamespace()
+    runner.model_config = SimpleNamespace()
+    graph = _FakeGraph()
+    dp_metadata = {0: _FakeDPMetadata([1])}
+    runner._cuda_graphs = {make_ffn_graph_key(dp_metadata): {"graph": graph}}
+    reloaded = []
+    monkeypatch.setattr(
+        ffn_model_runner_module,
+        "get_model_loader",
+        lambda load_config: SimpleNamespace(
+            load_weights=lambda model, model_config: reloaded.append(model)
+        ),
+    )
+    monkeypatch.setattr(
+        ffn_model_runner_module,
+        "DeviceMemoryProfiler",
+        lambda: nullcontext(SimpleNamespace(consumed_memory=0)),
+    )
+    metadata = _metadata()
+    runner.connector.attn_outputs.append(_payload("hidden", metadata))
+
+    runner.reload_weights()
+    runner.execute_model(dp_metadata_list=dp_metadata, is_graph_replaying=True)
+
+    assert reloaded == [model]
+    assert graph.replay_count == 0
+    assert graph.reset_count == 1
+    assert runner.connector.ffn_outputs == [("ffn(hidden, layer=0)", metadata)]
 
 
 def test_ffn_runner_releases_owned_runtime_state_on_shutdown(monkeypatch):
@@ -838,92 +893,3 @@ def test_ffn_worker_loop_logs_unexpected_thread_errors(caplog):
     with pytest.raises(RuntimeError, match="AFD FFN worker loop failed") as exc:
         worker.raise_ffn_loop_error_if_any()
     assert exc.value.__cause__ is expected_error
-
-
-def _connector_driven_worker(runner) -> AFDFFNWorker:
-    worker = object.__new__(AFDFFNWorker)
-    worker._ffn_thread = None
-    worker._ffn_shutdown_event = threading.Event()
-    worker._ffn_loop_error = None
-    worker.device = SimpleNamespace(type="cpu")
-    runner.connector = ConnectorDrivenConnector()
-    runner.model = "owned weights"
-    worker.model_runner = runner
-    return worker
-
-
-def test_ffn_worker_runs_connector_driven_steps_then_drains():
-    """A connector-driven runner steps until it reports the agreed stop, then
-    drains and finishes the receiver, without a shutdown request."""
-    events: list[object] = []
-    results = iter([True, True, False])
-
-    def step(*, cancel_requested):
-        events.append(("step", cancel_requested()))
-        return next(results)
-
-    runner = SimpleNamespace(
-        execute_connector_driven_step=step,
-        drain=lambda: events.append("drain"),
-        session=SimpleNamespace(finish_receiver=lambda: events.append("finish")),
-    )
-    worker = _connector_driven_worker(runner)
-
-    worker._run_ffn_server_loop()
-
-    assert events == [("step", False)] * 3 + ["drain", "finish"]
-
-
-def test_ffn_worker_stops_connector_driven_loop_at_the_agreed_step(monkeypatch):
-    """Shutdown proposes the stop step, waits for the loop to leave after it,
-    and only then releases native resources."""
-    stop_requested = threading.Event()
-
-    def request_stop():
-        stop_requested.set()
-        return 7
-
-    runner = SimpleNamespace(
-        execute_connector_driven_step=lambda *, cancel_requested: (
-            not stop_requested.is_set()
-        ),
-        drain=lambda: None,
-        session=SimpleNamespace(finish_receiver=lambda: None),
-        request_stop=request_stop,
-    )
-    worker = _connector_driven_worker(runner)
-    worker.start_ffn_server_loop()
-    thread = worker._ffn_thread
-
-    def native_shutdown(self):
-        if thread.is_alive():
-            raise RuntimeError("loop still uses runner resources")
-        self.model_runner.model = None
-
-    monkeypatch.setattr(gpu_worker_module.Worker, "shutdown", native_shutdown)
-    worker.shutdown()
-
-    assert stop_requested.is_set()
-    assert runner.model is None
-
-
-def test_ffn_worker_releases_resources_when_the_loop_misses_the_stop(
-    monkeypatch, caplog
-):
-    """A loop that does not reach the agreed step in time is logged, not
-    raised, so the connector can take its local-release fallback."""
-    runner = SimpleNamespace(request_stop=lambda: 7)
-    worker = _connector_driven_worker(runner)
-    worker._ffn_thread = SimpleNamespace(
-        join=lambda timeout: None, is_alive=lambda: True
-    )
-
-    def native_shutdown(self):
-        self.model_runner.model = None
-
-    monkeypatch.setattr(gpu_worker_module.Worker, "shutdown", native_shutdown)
-    with caplog.at_level(logging.ERROR, logger="afd_plugin.v1.worker.ffn_worker"):
-        worker.shutdown()
-
-    assert "did not reach the agreed stop step 7" in caplog.text
-    assert runner.model is None

@@ -11,7 +11,7 @@ hidden states between the Attention and FFN roles through the AFD connector.
 from collections.abc import Iterable
 from copy import copy
 from functools import partial
-from typing import TYPE_CHECKING, Any, TypeAlias
+from typing import TypeAlias
 
 import torch
 import torch.nn as nn
@@ -22,11 +22,17 @@ from vllm.model_executor.layers import fused_moe
 from vllm.model_executor.models import deepseek_v2 as native
 
 from afd_plugin.config import (
-    AFD_ASYNC_CONNECTOR,
+    CAMP2P_CONNECTOR,
     DEEPEP_M2N_CONNECTORS,
+    AFDConfig,
     parse_afd_config,
 )
 from afd_plugin.connectors import AFDExpertRoutingSpec
+from afd_plugin.model_executor.ffn.experts_shell import (
+    AFDFFNExpertsModel,
+    FFNExpertsSpec,
+    is_routed_block_weight,
+)
 from afd_plugin.model_executor.ffn.remote import RemoteFFNProxy, build_expert
 from afd_plugin.model_executor.models._weight_utils import (
     ATTENTION_ROLE,
@@ -35,15 +41,21 @@ from afd_plugin.model_executor.models._weight_utils import (
     filter_role_weights,
     layer_weight_path,
 )
-
-if TYPE_CHECKING:
-    from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
+from afd_plugin.model_executor.models.model_utils import (
+    AFDRoutedExpertsCausalLMHooks,
+    AFDRoutedExpertsModelHooks,
+    AFDRouterLogitsCausalLMHooks,
+    AFDRouterLogitsModelHooks,
+    reject_unsupported_features,
+)
 
 logger = init_logger(__name__)
 
 _DeepseekAdapterConfig: TypeAlias = (
     DeepseekV2Config | DeepseekV3Config | GlmMoeDsaConfig
 )
+
+ROUTED_STAGE = "mlp"
 
 
 def _is_moe_layer(config: _DeepseekAdapterConfig, layer_idx: int) -> bool:
@@ -53,14 +65,6 @@ def _is_moe_layer(config: _DeepseekAdapterConfig, layer_idx: int) -> bool:
         and layer_idx >= config.first_k_dense_replace
         and layer_idx % moe_layer_freq == 0
     )
-
-
-# Connectors whose Attention runs the shared experts, so their FFN builds
-# none: Async CAM, and DeepEP M2N whose FFN runs routed experts only.
-_ATTENTION_SHARED_EXPERTS_CONNECTORS = (
-    AFD_ASYNC_CONNECTOR,
-    *DEEPEP_M2N_CONNECTORS,
-)
 
 
 def _checkpoint_weight_roles(
@@ -92,93 +96,13 @@ def _checkpoint_weight_roles(
     return FFN_ROLE
 
 
-class GateOnlyRemoteMoE(RemoteFFNProxy):
-    """Attention-side MoE gate with experts delegated to the FFN role."""
-
-    def __init__(
-        self,
-        *,
-        config: _DeepseekAdapterConfig,
-        layer_idx: int,
-        prefix: str,
-        vllm_config: VllmConfig,
-    ) -> None:
-        super().__init__(layer_idx=layer_idx)
-        self.vllm_config = vllm_config
-        self.config = config
-        self.top_k = int(config.num_experts_per_tok)
-        # Construct the native shared MLP; Ascend selects its weight layout.
-        self.shared_experts = (
-            native.DeepseekV2MLP(
-                hidden_size=config.hidden_size,
-                intermediate_size=config.moe_intermediate_size
-                * config.n_shared_experts,
-                hidden_act=config.hidden_act,
-                quant_config=vllm_config.quant_config,
-                is_sequence_parallel=True,
-                prefix=f"{prefix}.shared_experts",
-            )
-            if (
-                config.n_shared_experts
-                and parse_afd_config(vllm_config, validate=False).connector
-                == AFD_ASYNC_CONNECTOR
-            )
-            else None
-        )
-        self.gate = native.GateLinear(
-            config.hidden_size,
-            config.n_routed_experts,
-            out_dtype=native._get_moe_router_dtype(config),
-            prefix=f"{prefix}.gate",
-        )
-        if getattr(config, "topk_method", None) == "noaux_tc":
-            self.gate.e_score_correction_bias = nn.Parameter(
-                torch.empty(config.n_routed_experts, dtype=torch.float32),
-            )
-        else:
-            self.gate.e_score_correction_bias = None
-
-        from afd_plugin.model_executor.models.npu.deepseek_v2_attention_gate import (
-            create_gate_router,
-        )
-
-        self.gate_router = create_gate_router(
-            gate=self.gate,
-            vllm_config=vllm_config,
-            config=config,
-            top_k=self.top_k,
-        )
-
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        from afd_plugin.model_executor.models.npu import (
-            deepseek_v2_attention_gate,
-        )
-
-        topk_weights, topk_ids, router_logits = (
-            deepseek_v2_attention_gate.compute_gate_topk(
-                gate=self.gate,
-                vllm_config=self.vllm_config,
-                config=self.config,
-                top_k=self.top_k,
-                hidden_states=hidden_states,
-                gate_router=self.gate_router,
-            )
-        )
-        return self._send_and_receive(
-            hidden_states,
-            topk_weights=topk_weights,
-            topk_ids=topk_ids,
-            router_logits=router_logits,
-        )
-
-
 class AFDDeepseekV2RemoteExpertsMoE(native.DeepseekV2MoE):
-    """Native DeepSeek MoE forward with remote experts and no expert weights."""
+    """DeepSeek MoE with a remote runner and no local expert weights."""
 
     # Patch reason: native DeepseekV2MoE constructs local routed/shared experts
     # through FusedMoEFactory.
-    # Patch functionality: keep the native MoE forward. Construct only the
-    # gate owned by Attention, and build the experts through FusedMoEFactory
+    # Patch functionality: construct only the gate owned by Attention
+    # and build the experts through FusedMoEFactory
     # with a runner whose experts run on the FFN role and allocate no expert
     # weights. As native, the runner holds the gate and applies it. When the
     # connector sends routes (DeepEP M2N), Attention also builds the shared
@@ -186,8 +110,8 @@ class AFDDeepseekV2RemoteExpertsMoE(native.DeepseekV2MoE):
     # Signature: AFD-owned; takes vllm_config for the factory, adds
     # compute_gate_on_attention and sends_routes, and omits quant_config
     # because no local expert kernel is constructed.
-    # Upstream: vLLM v0.32.0, vllm/model_executor/models/deepseek_v2.py
-    # Commit: 5df63a7203cdb9328d824a27b682e77c7b9928be
+    # Upstream: vLLM v0.34.0, vllm/model_executor/models/deepseek_v2.py
+    # Commit: 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
     def __init__(
         self,
         *,
@@ -275,6 +199,22 @@ class AFDDeepseekV2RemoteExpertsMoE(native.DeepseekV2MoE):
         )
         # ### PATCH END: construct a remote-experts native MoE shell.
 
+    # Patch reason: an Ascend graph dropped CAMP2P sends through the native view (#643).
+    # Patch functionality: pass the original 2-D activation to CAMP2P.
+    # Signature: matches vLLM v0.34.0 DeepseekV2MoE.forward (62d4bc3c).
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        already_sequence_parallel: bool = False,
+    ) -> torch.Tensor:
+        # ### PATCH START: preserve the CAMP2P graph reference.
+        if native.current_platform.device_type == "npu":
+            return self.experts(
+                hidden_states=hidden_states, router_logits=hidden_states
+            )
+        # ### PATCH END: preserve the CAMP2P graph reference.
+        return super().forward(hidden_states, already_sequence_parallel)
+
 
 class AFDDeepseekV2DecoderLayer(native.DeepseekV2DecoderLayer):
     """DeepSeek decoder layer with separable Attention and FFN execution."""
@@ -282,8 +222,8 @@ class AFDDeepseekV2DecoderLayer(native.DeepseekV2DecoderLayer):
     # Patch reason: native DeepSeek constructs both Attention and FFN modules.
     # Patch functionality: construct only the modules owned by the active AFD role.
     # Signature: matches upstream; no added parameters.
-    # Upstream: vLLM v0.32.0, vllm/model_executor/models/deepseek_v2.py
-    # Commit: 5df63a7203cdb9328d824a27b682e77c7b9928be
+    # Upstream: vLLM v0.34.0, vllm/model_executor/models/deepseek_v2.py
+    # Commit: 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -338,20 +278,15 @@ class AFDDeepseekV2DecoderLayer(native.DeepseekV2DecoderLayer):
         )
 
         # ### PATCH START: construct only the stage owned by this AFD role.
-        self.vllm_config = vllm_config
-        self.config = config
         self.is_moe_layer = is_moe_layer
         self.compute_gate_on_attention = bool(
             afd_config.compute_gate_on_attention,
         )
         device_type = native.current_platform.device_type
-        # build_expert rejects Attention-side EPLB for these remote experts.
-        self.uses_remote_experts = device_type == "cuda" and self.is_moe_layer
-        if self.compute_gate_on_attention and device_type not in ("cuda", "npu"):
+        if self.compute_gate_on_attention and device_type != "cuda":
             raise RuntimeError(
-                "DeepSeekV2 compute_gate_on_attention requires CUDA or NPU",
+                "DeepSeekV2 compute_gate_on_attention requires CUDA",
             )
-        self.top_k = int(config.num_experts_per_tok)
 
         if afd_role == "attention":
             attn_cls = (
@@ -387,20 +322,18 @@ class AFDDeepseekV2DecoderLayer(native.DeepseekV2DecoderLayer):
                 **attn_kwargs,
             )
 
-            if self.uses_remote_experts:
+            uses_camp2p_moe_runner = (
+                device_type == "npu"
+                and afd_config.connector == CAMP2P_CONNECTOR
+                and config.model_type == "deepseek_v2"
+            )
+            if self.is_moe_layer and (device_type == "cuda" or uses_camp2p_moe_runner):
                 self.mlp = AFDDeepseekV2RemoteExpertsMoE(
                     config=config,
                     vllm_config=vllm_config,
                     prefix=f"{prefix}.mlp",
                     compute_gate_on_attention=self.compute_gate_on_attention,
                     sends_routes=afd_config.connector in DEEPEP_M2N_CONNECTORS,
-                )
-            elif self.compute_gate_on_attention and self.is_moe_layer:
-                self.mlp = GateOnlyRemoteMoE(
-                    config=config,
-                    layer_idx=layer_idx,
-                    prefix=f"{prefix}.mlp",
-                    vllm_config=vllm_config,
                 )
             elif self.compute_gate_on_attention:
                 self.mlp = native.DeepseekV2MLP(
@@ -425,7 +358,7 @@ class AFDDeepseekV2DecoderLayer(native.DeepseekV2DecoderLayer):
                 if device_type == "npu":
                     native.FusedMoEFactory = fused_moe.FusedMoEFactory
                 moe_config = config
-                if afd_config.connector in _ATTENTION_SHARED_EXPERTS_CONNECTORS:
+                if afd_config.connector in DEEPEP_M2N_CONNECTORS:
                     moe_config = copy(config)
                     # HF validates this public field as int, but pinned native
                     # MoE uses only None to omit shared construction (0 builds
@@ -442,7 +375,7 @@ class AFDDeepseekV2DecoderLayer(native.DeepseekV2DecoderLayer):
                         not native.rocm_aiter_ops.is_fused_moe_enabled()
                     ),
                 )
-                if self.compute_gate_on_attention and device_type == "cuda":
+                if self.compute_gate_on_attention:
                     # Keep the gate weights loadable, but with the runner's
                     # gate cleared it consumes the Attention-side router
                     # logits instead of computing its own (gate is None means
@@ -466,87 +399,9 @@ class AFDDeepseekV2DecoderLayer(native.DeepseekV2DecoderLayer):
         )
         self.routed_scaling_factor = getattr(config, "routed_scaling_factor", 1.0)
 
-    # Target: vLLM 5df63a7, DeepseekV2DecoderLayer.forward attention fragment.
-    # AFD splits execution before the remote FFN and computes routing locally.
-    # This AFD-owned method adds already_sequence_parallel because a one-token
-    # stage can have equal global/local row counts; shape alone is ambiguous.
-    # Keep collective ownership here until upstream exposes the split boundary.
-    def compute_attn_output(
-        self,
-        positions: torch.Tensor,
-        hidden_states: torch.Tensor,
-        residual: torch.Tensor | None,
-        llama_4_scaling: torch.Tensor | None = None,
-        *,
-        already_sequence_parallel: bool = False,
-    ) -> tuple[
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor | None,
-        torch.Tensor | None,
-        torch.Tensor | None,
-    ]:
-        if residual is None:
-            residual = hidden_states.clone()
-            hidden_states = self.input_layernorm(hidden_states)
-        else:
-            hidden_states, residual = self.input_layernorm(hidden_states, residual)
-
-        if self.use_sequence_parallel_moe and already_sequence_parallel:
-            hidden_states = native.tensor_model_parallel_all_gather(hidden_states, 0)
-            hidden_states = hidden_states[: positions.shape[0]]
-
-        attn_kwargs: dict[str, torch.Tensor | None] = {
-            "positions": positions,
-            "hidden_states": hidden_states,
-        }
-        if not self.use_mha:
-            attn_kwargs["llama_4_scaling"] = llama_4_scaling
-        hidden_states = self.self_attn(**attn_kwargs)
-
-        if (
-            not isinstance(self.self_attn, native.DeepseekAttention)
-            and hidden_states.dtype == torch.float16
-        ):
-            hidden_states *= 1.0 / self.routed_scaling_factor
-            if self.layer_idx == 0:
-                residual *= 1.0 / self.routed_scaling_factor
-
-        if self.use_sequence_parallel_moe:
-            tp_size = native.get_tensor_model_parallel_world_size()
-            sp_pad = (-hidden_states.shape[0]) % tp_size
-            hidden_states = torch.nn.functional.pad(hidden_states, (0, 0, 0, sp_pad))
-            hidden_states = native.tensor_model_parallel_reduce_scatter(
-                hidden_states, 0
-            )
-            if not already_sequence_parallel:
-                residual = native.sequence_parallel_chunk(residual)
-
-        hidden_states, residual = self.post_attention_layernorm(
-            hidden_states,
-            residual,
-        )
-        topk_weights = None
-        topk_ids = None
-        router_logits = None
-        # NPU-only: Attention-side gate/topk is implemented in the NPU helper.
-        if self.compute_gate_on_attention and self.is_moe_layer:
-            from afd_plugin.model_executor.models.npu import (
-                deepseek_v2_attention_gate,
-            )
-
-            topk_weights, topk_ids, router_logits = (
-                deepseek_v2_attention_gate.compute_attention_gate_topk(
-                    self,
-                    hidden_states,
-                )
-            )
-        return hidden_states, residual, topk_weights, topk_ids, router_logits
-
     def compute_ffn_output(
         self,
         hidden_states: torch.Tensor,
-        **kwargs: Any,
     ) -> torch.Tensor:
         if self.compute_gate_on_attention and not self.is_moe_layer:
             raise RuntimeError(
@@ -554,8 +409,6 @@ class AFDDeepseekV2DecoderLayer(native.DeepseekV2DecoderLayer):
                 "when compute_gate_on_attention=true",
             )
         if self.compute_gate_on_attention:
-            if native.current_platform.device_type == "npu":
-                raise RuntimeError("Async CAM FFN requires the layered executor")
             raise RuntimeError(
                 "GPU Attention-side gate must call compute_experts_output",
             )
@@ -590,7 +443,11 @@ class AFDDeepseekV2DecoderLayer(native.DeepseekV2DecoderLayer):
 
 
 @native.support_torch_compile
-class AFDDeepseekV2Model(native.DeepseekV2Model):
+class AFDDeepseekV2Model(
+    AFDRoutedExpertsModelHooks,
+    AFDRouterLogitsModelHooks,
+    native.DeepseekV2Model,
+):
     """DeepSeek model wrapper that routes Attention outputs through AFD."""
 
     fall_back_to_pt_during_load = False
@@ -598,24 +455,24 @@ class AFDDeepseekV2Model(native.DeepseekV2Model):
     # Patch reason: native DeepSeek always creates native Decoder layers.
     # Patch functionality: create role-aware AFD layers without full allocation.
     # Signature: matches upstream; no added parameters.
-    # Upstream: vLLM v0.32.0, vllm/model_executor/models/deepseek_v2.py
-    # Commit: 5df63a7203cdb9328d824a27b682e77c7b9928be
+    # Upstream: vLLM v0.34.0, vllm/model_executor/models/deepseek_v2.py
+    # Commit: 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         # ### PATCH START: require AFD activation and avoid native allocation.
         afd_config = parse_afd_config(vllm_config, validate=False)
-        if vllm_config.parallel_config.use_sequence_parallel_moe and not (
-            native.current_platform.device_type == "npu"
-            and afd_config.role == "attention"
-            and afd_config.connector == AFD_ASYNC_CONNECTOR
-            and afd_config.compute_gate_on_attention
-        ):
+        if native.current_platform.device_type == "cuda":
+            reject_unsupported_features(
+                vllm_config, "DeepSeek", "speculative decoding", "LoRA"
+            )
+        # Keep this check: the NPU validator does not reject SP MoE, and this
+        # model also runs on Ascend.
+        if vllm_config.parallel_config.use_sequence_parallel_moe:
             raise RuntimeError(
                 "AFD DeepSeek does not support sequence-parallel MoE",
             )
         torch.nn.Module.__init__(self)
         self.vllm_config = vllm_config
         self.compilation_config = vllm_config.compilation_config
-        self.afd_config = afd_config
         # ### PATCH END
 
         config = vllm_config.model_config.hf_config
@@ -669,14 +526,10 @@ class AFDDeepseekV2Model(native.DeepseekV2Model):
         )
         # ### PATCH END
 
-        # Needed by the inherited native loader to route fused shared-expert
-        # checkpoints; role-local shells never enable the fused path.
-        self.is_fused_shared_expert_enabled = (
-            native.is_model_fused_shared_expert_compatible(
-                self.layers,
-                native.DeepseekV2MoE,
-                "mlp",
-            )
+        self.fused_shared_expert_layers = native.get_fused_shared_expert_layers(
+            self,
+            native.DeepseekV2MoE,
+            enable_eplb=vllm_config.parallel_config.enable_eplb,
         )
 
         if native.get_pp_group().is_last_rank:
@@ -704,72 +557,12 @@ class AFDDeepseekV2Model(native.DeepseekV2Model):
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
 
-    def forward(
-        self,
-        input_ids: torch.Tensor | None,
-        positions: torch.Tensor,
-        intermediate_tensors: native.IntermediateTensors | None,
-        inputs_embeds: torch.Tensor | None = None,
-    ) -> torch.Tensor | native.IntermediateTensors:
-        if self.afd_config.connector == AFD_ASYNC_CONNECTOR:
-            from afd_plugin.model_executor.models.npu import (
-                deepseek_v2_async_cam_forward,
-            )
-
-            return deepseek_v2_async_cam_forward.run_model_forward(
-                self,
-                input_ids,
-                positions,
-                intermediate_tensors,
-                inputs_embeds,
-            )
-        return super().forward(
-            input_ids,
-            positions,
-            intermediate_tensors,
-            inputs_embeds,
-        )
-
-    def compute_ffn_output(
-        self,
-        hidden_states: torch.Tensor,
-        layer_idx: int,
-        **kwargs: Any,
-    ) -> torch.Tensor:
-        return self.layers[layer_idx].compute_ffn_output(
-            hidden_states,
-            **kwargs,
-        )
-
-    def compute_experts_output(
-        self,
-        hidden_states: torch.Tensor,
-        layer_idx: int,
-        router_logits: torch.Tensor,
-    ) -> torch.Tensor:
-        return self.layers[layer_idx].compute_experts_output(
-            hidden_states,
-            router_logits,
-        )
-
     def get_experts_layer_indices(self) -> tuple[int, ...]:
-        # Async NPU FFN and CUDA remote-expert execution share this inventory.
-        # uses_remote_experts selects a CUDA-specific construction path; it
-        # does not describe whether an NPU decoder contains routed experts.
         return tuple(
             layer_idx
             for layer_idx, layer in enumerate(self.layers)
             if isinstance(layer, AFDDeepseekV2DecoderLayer) and layer.is_moe_layer
         )
-
-    def get_routed_experts(self, layer_idx: int) -> "RoutedExperts":
-        """FFN only: the vLLM module holding one MoE layer's local experts.
-
-        Connectors that route on Attention run these experts themselves. The
-        FFN never applies ``routed_scaling_factor``: Attention's runner scales
-        the combined output.
-        """
-        return self.layers[layer_idx].mlp.experts.routed_experts
 
     def get_experts_routing_spec(
         self,
@@ -783,23 +576,12 @@ class AFDDeepseekV2Model(native.DeepseekV2Model):
             router_logits_dtype=gate.out_dtype or gate.weight.dtype,
         )
 
-    def _get_llama_4_scaling(
-        self,
-        positions: torch.Tensor,
-    ) -> torch.Tensor | None:
-        llama_4_scaling_config = getattr(self.config, "llama_4_scaling", None)
-        if llama_4_scaling_config is None:
-            return None
-        return native._get_llama_4_scaling(
-            original_max_position_embeddings=llama_4_scaling_config[
-                "original_max_position_embeddings"
-            ],
-            scaling_beta=llama_4_scaling_config["beta"],
-            positions=positions,
-        )
 
-
-class AFDDeepseekV2ForCausalLM(native.DeepseekV2ForCausalLM):
+class AFDDeepseekV2ForCausalLM(
+    AFDRoutedExpertsCausalLMHooks,
+    AFDRouterLogitsCausalLMHooks,
+    native.DeepseekV2ForCausalLM,
+):
     """DeepSeekV2 causal LM wrapper for AFD execution."""
 
     model_cls = AFDDeepseekV2Model
@@ -808,38 +590,6 @@ class AFDDeepseekV2ForCausalLM(native.DeepseekV2ForCausalLM):
         self.afd_config = parse_afd_config(vllm_config, validate=False)
         self.afd_role = self.afd_config.role
         super().__init__(vllm_config=vllm_config, prefix=prefix)
-
-    def compute_ffn_output(
-        self,
-        hidden_states: torch.Tensor,
-        layer_idx: int,
-        **kwargs: Any,
-    ) -> torch.Tensor:
-        return self.model.compute_ffn_output(hidden_states, layer_idx, **kwargs)
-
-    def compute_experts_output(
-        self,
-        hidden_states: torch.Tensor,
-        layer_idx: int,
-        router_logits: torch.Tensor,
-    ) -> torch.Tensor:
-        return self.model.compute_experts_output(
-            hidden_states,
-            layer_idx,
-            router_logits,
-        )
-
-    def get_experts_layer_indices(self) -> tuple[int, ...]:
-        return self.model.get_experts_layer_indices()
-
-    def get_routed_experts(self, layer_idx: int) -> "RoutedExperts":
-        return self.model.get_routed_experts(layer_idx)
-
-    def get_experts_routing_spec(
-        self,
-        layer_idx: int,
-    ) -> AFDExpertRoutingSpec:
-        return self.model.get_experts_routing_spec(layer_idx)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         return super().load_weights(
@@ -851,10 +601,57 @@ class AFDDeepseekV2ForCausalLM(native.DeepseekV2ForCausalLM):
                     config=self.config,
                     compute_gate_on_attention=self.afd_config.compute_gate_on_attention,
                     attention_shared_experts=self.afd_config.connector
-                    in _ATTENTION_SHARED_EXPERTS_CONNECTORS,
+                    in DEEPEP_M2N_CONNECTORS,
                 ),
             )
         )
+
+
+def _validate_routed_experts_config(
+    vllm_config: VllmConfig,
+    _afd_config: AFDConfig,
+) -> None:
+    """Reject DeepSeek routed-experts configurations outside CUDA static EP."""
+    if native.current_platform.device_type != "cuda":
+        raise RuntimeError("AFD DeepSeek routed experts currently support CUDA only")
+    if vllm_config.parallel_config.use_sequence_parallel_moe:
+        raise RuntimeError(
+            "AFD DeepSeek does not support sequence-parallel MoE",
+        )
+    reject_unsupported_features(vllm_config, "DeepSeek", "speculative decoding", "LoRA")
+
+
+def _build_deepseek_v2_sparse_block(
+    vllm_config: VllmConfig,
+    _layer_idx: int,
+    prefix: str,
+) -> nn.Module:
+    moe_config = copy(vllm_config.model_config.hf_text_config)
+    # HF validates this public field as int, while pinned native MoE uses
+    # only None to omit shared-expert construction (0 builds a zero-width MLP).
+    object.__setattr__(moe_config, "n_shared_experts", None)
+    return native.DeepseekV2MoE(
+        config=moe_config,
+        parallel_config=vllm_config.parallel_config,
+        quant_config=vllm_config.quant_config,
+        prefix=prefix,
+        apply_routed_scale_to_output=(not native.rocm_aiter_ops.is_fused_moe_enabled()),
+    )
+
+
+DEEPSEEK_V2_FFN_EXPERTS_SPEC = FFNExpertsSpec[_DeepseekAdapterConfig](
+    ffn_submodule=ROUTED_STAGE,
+    is_moe_layer=_is_moe_layer,
+    build_sparse_block=_build_deepseek_v2_sparse_block,
+    is_routed_expert_weight=is_routed_block_weight,
+    validate=_validate_routed_experts_config,
+)
+
+
+class AFDDeepseekV2RoutedExperts(AFDFFNExpertsModel):
+    """FFN-only DeepSeek V2 model for routed-experts connectors."""
+
+    experts_spec = DEEPSEEK_V2_FFN_EXPERTS_SPEC
 
 
 class AFDDeepseekForCausalLM(AFDDeepseekV2ForCausalLM):
@@ -872,6 +669,7 @@ class AFDGlmMoeDsaForCausalLM(AFDDeepseekV2ForCausalLM):
 __all__ = [
     "AFDDeepseekForCausalLM",
     "AFDDeepseekV2ForCausalLM",
+    "AFDDeepseekV2RoutedExperts",
     "AFDDeepseekV3ForCausalLM",
     "AFDGlmMoeDsaForCausalLM",
 ]

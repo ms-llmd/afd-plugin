@@ -17,6 +17,7 @@ else:
 
 pytest.importorskip("vllm")
 
+from transformers import DeepseekV2Config  # noqa: E402
 from vllm.config import CompilationMode, set_current_vllm_config  # noqa: E402
 
 from afd_plugin.config import DEEPEP_M2N_CONNECTOR, AFDConfig  # noqa: E402
@@ -26,18 +27,12 @@ from tests.unit.fakes.connector import install_proxy_context  # noqa: E402
 from tests.unit.fakes.model_layers import GateLinear
 from tests.unit.fakes.model_layers import Stage as _FakeStage  # noqa: E402
 from tests.unit.fakes.model_layers import stage_type as _stage_type
+from tests.unit.fakes.platform import use_cpu_moe_factory  # noqa: E402
 from tests.unit.fakes.vllm_config import attention_moe_vllm_config  # noqa: E402
 
 
 @pytest.fixture
 def construction_env(monkeypatch):
-    from afd_plugin.model_executor.models.npu import deepseek_v2_attention_gate
-
-    monkeypatch.setattr(
-        deepseek_v2_attention_gate,
-        "create_gate_router",
-        lambda **kwargs: SimpleNamespace(gate=kwargs["gate"]),
-    )
     calls: dict[str, list[str]] = {
         "attention": [],
         "dense": [],
@@ -48,9 +43,7 @@ def construction_env(monkeypatch):
     }
 
     def bind(stage_type):
-        # vLLM 0.30 resolves MoE layers with isinstance() (e.g.
-        # is_model_fused_shared_expert_compatible), so the native stand-ins
-        # must be real classes, not callable factories.
+        # Native shared-expert layer discovery uses isinstance().
         class _BoundStage(stage_type):  # type: ignore[valid-type,misc]
             def __init__(self, *args, **kwargs):
                 super().__init__(calls, *args, **kwargs)
@@ -110,7 +103,10 @@ def _vllm_config(*, layer_count: int = 2):
     return SimpleNamespace(
         cache_config=None,
         compilation_config=SimpleNamespace(mode=CompilationMode.NONE),
-        model_config=SimpleNamespace(hf_config=config, use_mla=False),
+        lora_config=None,
+        model_config=SimpleNamespace(
+            hf_config=config, hf_text_config=config, use_mla=False
+        ),
         parallel_config=SimpleNamespace(
             enable_eplb=False,
             eplb_config=SimpleNamespace(num_redundant_experts=0),
@@ -162,6 +158,7 @@ def _single_ep_rank():
 @pytest.fixture
 def cuda_construction_env(monkeypatch, construction_env):
     """A real vLLM config and CUDA placement for native-factory MoE runners."""
+    use_cpu_moe_factory(monkeypatch)
     config = attention_moe_vllm_config(
         hf_config=_vllm_config().model_config.hf_config,
         use_mla=False,
@@ -178,12 +175,16 @@ def _parameter_names(module: nn.Module) -> set[str]:
     return {name for name, _ in module.named_parameters()}
 
 
-def test_standard_attention_constructs_no_ffn_parameters(
+def test_legacy_deepseek_npu_attention_constructs_no_ffn_parameters(
     monkeypatch,
     construction_env,
 ):
-    dense = _make_layer(monkeypatch, role="attention", layer_idx=0)
-    moe = _make_layer(monkeypatch, role="attention", layer_idx=1)
+    dense = _make_layer(
+        monkeypatch, role="attention", layer_idx=0, connector="CAMP2pAFDConnector"
+    )
+    moe = _make_layer(
+        monkeypatch, role="attention", layer_idx=1, connector="CAMP2pAFDConnector"
+    )
 
     assert isinstance(dense.mlp, adapter.RemoteFFNProxy)
     assert isinstance(moe.mlp, adapter.RemoteFFNProxy)
@@ -191,72 +192,46 @@ def test_standard_attention_constructs_no_ffn_parameters(
     assert not any(name.startswith("mlp.") for name in _parameter_names(moe))
 
 
-def test_npu_async_ffn_layer_inventory_excludes_dense_and_pp_placeholders(
-    monkeypatch, construction_env
+def test_v2_camp2p_sends_the_decoder_activation(
+    monkeypatch, construction_env, cam_factory_on_cpu
+):
+    hf = _vllm_config().model_config.hf_config
+    hf.model_type = "deepseek_v2"
+    config = attention_moe_vllm_config(hf_config=hf, use_mla=False)
+    monkeypatch.setattr(adapter.native, "get_ep_group", _single_ep_rank)
+    with set_current_vllm_config(config):
+        moe = _make_layer(
+            monkeypatch,
+            role="attention",
+            layer_idx=1,
+            vllm_config=config,
+            connector="CAMP2pAFDConnector",
+        ).mlp
+    events: list[tuple] = []
+    install_proxy_context(monkeypatch, events, stage_idx=0)
+    hidden = torch.ones(2, hf.hidden_size)
+
+    output = moe(hidden)
+
+    assert list(moe.parameters()) == []
+    assert config.compilation_config.static_all_moe_layers == [
+        "model.layers.1.mlp.experts"
+    ]
+    assert [e[0] for e in events] == ["send", "yield", "recv"]
+    assert events[0][1] is hidden and events[-1][1] is hidden
+    assert events[0][3] == {}
+    torch.testing.assert_close(output, hidden * 0.25)
+
+
+def test_ffn_layer_inventory_excludes_dense_and_pp_placeholders(
+    monkeypatch, cuda_construction_env
 ):
     model = object.__new__(adapter.AFDDeepseekV2Model)
     nn.Module.__init__(model)
-    dense = _make_layer(monkeypatch, role="ffn", layer_idx=0, attention_gate=True)
-    moe = _make_layer(monkeypatch, role="ffn", layer_idx=2, attention_gate=True)
-    assert not moe.uses_remote_experts, "NPU does not use the CUDA remote proxy"
+    dense = _make_layer(monkeypatch, role="ffn", layer_idx=0)
+    moe = _make_layer(monkeypatch, role="ffn", layer_idx=2)
     model.layers = nn.ModuleList([dense, nn.Identity(), moe])
-    # #461 iterates this inventory before submitting its first CAM receive.
     assert model.get_experts_layer_indices() == (2,)
-
-
-def test_attention_gate_keeps_dense_local_and_gate_at_mlp_path(
-    monkeypatch,
-    construction_env,
-):
-    dense = _make_layer(
-        monkeypatch,
-        role="attention",
-        layer_idx=0,
-        attention_gate=True,
-    )
-    moe = _make_layer(
-        monkeypatch,
-        role="attention",
-        layer_idx=1,
-        attention_gate=True,
-    )
-
-    assert isinstance(moe.mlp, adapter.GateOnlyRemoteMoE)
-    assert "mlp.gate.weight" in _parameter_names(moe)
-    assert "mlp.gate.e_score_correction_bias" in _parameter_names(moe)
-    assert not any("experts" in name for name in _parameter_names(moe))
-    assert not isinstance(dense.mlp, adapter.RemoteFFNProxy)
-
-
-def test_npu_gate_only_uses_native_gate_precision_and_checkpoint_name(
-    monkeypatch,
-    construction_env,
-):
-
-    monkeypatch.setattr(adapter.native, "GateLinear", GateLinear)
-    vllm_config = _vllm_config()
-    vllm_config.model_config.hf_config.moe_router_dtype = "float32"
-
-    layer = _make_layer(
-        monkeypatch,
-        role="attention",
-        layer_idx=1,
-        attention_gate=True,
-        vllm_config=vllm_config,
-    )
-
-    gate = layer.mlp.gate
-    assert gate.weight.dtype == torch.float32
-    assert "mlp.gate.weight" in _parameter_names(layer)
-
-    checkpoint_weight = torch.ones_like(gate.weight, dtype=torch.bfloat16)
-    result = layer.load_state_dict(
-        {"mlp.gate.weight": checkpoint_weight},
-        strict=False,
-    )
-    assert "mlp.gate.weight" not in result.unexpected_keys
-    assert gate.weight.dtype == torch.float32
-    assert torch.equal(gate.weight, checkpoint_weight.float())
 
 
 def test_cuda_attention_gate_uses_native_gate_contract(
@@ -441,6 +416,7 @@ def test_ffn_constructs_no_real_attention(
 
 def _remote_experts_shell(monkeypatch, *, compute_gate_on_attention: bool):
     """A CUDA P2P Attention MoE shell with its native factory runner."""
+    use_cpu_moe_factory(monkeypatch)
     monkeypatch.setattr(remote, "current_platform", SimpleNamespace(device_type="cuda"))
     monkeypatch.setattr(adapter.native, "get_ep_group", _single_ep_rank)
     monkeypatch.setattr(adapter.native, "GateLinear", GateLinear)
@@ -597,7 +573,7 @@ def test_ffn_side_gate_keeps_native_internal_router(
 
 def test_attention_gate_ffn_dense_uses_non_executing_placeholder(
     monkeypatch,
-    construction_env,
+    cuda_construction_env,
 ):
     dense = _make_layer(
         monkeypatch,
@@ -605,15 +581,7 @@ def test_attention_gate_ffn_dense_uses_non_executing_placeholder(
         layer_idx=0,
         attention_gate=True,
     )
-    moe = _make_layer(
-        monkeypatch,
-        role="ffn",
-        layer_idx=1,
-        attention_gate=True,
-    )
-
     assert isinstance(dense.mlp, adapter.native.PPMissingLayer)
-    assert isinstance(moe.self_attn, adapter.native.PPMissingLayer)
 
 
 def _patch_model_constructor_dependencies(
@@ -674,6 +642,35 @@ def test_model_constructor_uses_role_aware_layers(
     assert model.num_redundant_experts == 0
 
 
+@pytest.mark.parametrize("fused", [False, True])
+def test_npu_role_local_model_exposes_shared_expert_layers_to_native_loader(
+    monkeypatch,
+    construction_env,
+    fused,
+):
+    def load_weights(model, weights):
+        assert model.fused_shared_expert_layers == (
+            frozenset({1}) if fused else frozenset()
+        )
+        return {name for name, _ in weights}
+
+    monkeypatch.setattr(adapter.native.DeepseekV2Model, "load_weights", load_weights)
+    monkeypatch.setattr(
+        adapter, "parse_afd_config", lambda *_args, **_kwargs: AFDConfig(role="ffn")
+    )
+    monkeypatch.setattr(
+        adapter.native.DeepseekV2MoE,
+        "is_fused_shared_expert_enabled",
+        fused,
+        raising=False,
+    )
+    _patch_model_constructor_dependencies(monkeypatch, construction_env)
+    model = adapter.AFDDeepseekV2Model(vllm_config=_vllm_config(), prefix="model")
+    weight_name = "layers.1.mlp.shared_experts.down_proj.weight"
+
+    assert model.load_weights([(weight_name, torch.empty(1))]) == {weight_name}
+
+
 def test_afd_alias_without_activation_fails_before_construction(monkeypatch):
     vllm_config = SimpleNamespace(
         additional_config={},
@@ -686,29 +683,61 @@ def test_afd_alias_without_activation_fails_before_construction(monkeypatch):
         adapter.AFDDeepseekV2DecoderLayer(vllm_config, "model.layers.0")
 
 
+@pytest.mark.parametrize("role", ["attention", "ffn"])
 def test_model_constructor_rejects_sequence_parallel_moe_before_allocation(
     monkeypatch,
     construction_env,
+    role,
 ):
     vllm_config = _vllm_config()
     vllm_config.parallel_config.use_sequence_parallel_moe = True
     monkeypatch.setattr(
         adapter,
         "parse_afd_config",
-        lambda *_args, **_kwargs: AFDConfig(role="ffn"),
+        lambda *_args, **_kwargs: AFDConfig(role=role, connector="CAMP2pAFDConnector"),
     )
 
     with pytest.raises(RuntimeError, match="sequence-parallel MoE"):
         adapter.AFDDeepseekV2Model(vllm_config=vllm_config, prefix="model")
 
 
-def test_npu_async_attention_allows_model_owned_sp(
+@pytest.mark.parametrize(
+    "config_field,feature",
+    [
+        ("speculative_config", "speculative decoding"),
+        ("lora_config", "LoRA"),
+    ],
+)
+def test_cuda_model_rejects_unsupported_features_before_allocation(
+    monkeypatch,
+    construction_env,
+    config_field,
+    feature,
+):
+    vllm_config = _vllm_config()
+    setattr(vllm_config, config_field, SimpleNamespace())
+    monkeypatch.setattr(
+        adapter.native,
+        "current_platform",
+        SimpleNamespace(device_type="cuda"),
+    )
+    monkeypatch.setattr(
+        adapter,
+        "parse_afd_config",
+        lambda *_args, **_kwargs: AFDConfig(role="attention"),
+    )
+
+    with pytest.raises(RuntimeError, match=f"DeepSeek does not support {feature}"):
+        adapter.AFDDeepseekV2Model(vllm_config=vllm_config, prefix="model")
+
+
+def test_npu_model_skips_the_cuda_feature_checks(
     monkeypatch,
     construction_env,
 ):
     vllm_config = _vllm_config()
-    vllm_config.parallel_config.use_sequence_parallel_moe = True
-    vllm_config.parallel_config.pipeline_parallel_size = 1
+    vllm_config.speculative_config = SimpleNamespace()
+    vllm_config.lora_config = SimpleNamespace()
     monkeypatch.setattr(
         adapter.native,
         "current_platform",
@@ -717,59 +746,18 @@ def test_npu_async_attention_allows_model_owned_sp(
     monkeypatch.setattr(
         adapter,
         "parse_afd_config",
-        lambda *_args, **_kwargs: AFDConfig(
-            role="attention",
-            connector="CAMAsyncAFDConnector",
-            compute_gate_on_attention=True,
-        ),
+        lambda *_args, **_kwargs: AFDConfig(role="attention"),
     )
     _patch_model_constructor_dependencies(monkeypatch, construction_env)
+
     model = adapter.AFDDeepseekV2Model(vllm_config=vllm_config, prefix="model")
-    assert not model.layers[0].use_sequence_parallel_moe
-    assert model.layers[1].use_sequence_parallel_moe is True
+
+    assert isinstance(model, adapter.native.DeepseekV2Model)
 
 
-@pytest.mark.parametrize(
-    "device_type,connector",
-    [
-        ("cuda", "CAMAsyncAFDConnector"),
-        ("npu", "CAMP2pAFDConnector"),
-    ],
-)
-def test_sp_remains_rejected_outside_npu_async_attention(
-    monkeypatch,
-    construction_env,
-    device_type,
-    connector,
+def test_m2n_ffn_omits_attention_owned_shared_with_real_hf_config(
+    monkeypatch, cuda_construction_env
 ):
-    vllm_config = _vllm_config()
-    vllm_config.parallel_config.use_sequence_parallel_moe = True
-    monkeypatch.setattr(
-        adapter.native,
-        "current_platform",
-        SimpleNamespace(device_type=device_type),
-    )
-    monkeypatch.setattr(
-        adapter,
-        "parse_afd_config",
-        lambda *_args, **_kwargs: AFDConfig(
-            role="attention",
-            connector=connector,
-            compute_gate_on_attention=True,
-        ),
-    )
-    with pytest.raises(RuntimeError, match="sequence-parallel MoE"):
-        adapter.AFDDeepseekV2Model(vllm_config=vllm_config, prefix="model")
-
-
-@pytest.mark.parametrize(
-    "connector", ["CAMAsyncAFDConnector", DEEPEP_M2N_CONNECTOR], ids=["async", "m2n"]
-)
-def test_ffn_omits_attention_owned_shared_with_real_hf_config(
-    monkeypatch, construction_env, connector
-):
-    from transformers import DeepseekV2Config
-
     original = DeepseekV2Config(
         n_shared_experts=1,
         n_routed_experts=8,
@@ -784,6 +772,7 @@ def test_ffn_omits_attention_owned_shared_with_real_hf_config(
         def __init__(self, *, config, **kwargs):
             super().__init__()
             native_configs.append(config)
+            self.experts = SimpleNamespace(gate=None)
 
     monkeypatch.setattr(adapter.native, "DeepseekV2MoE", RoutedMoE)
     monkeypatch.setattr(
@@ -791,7 +780,7 @@ def test_ffn_omits_attention_owned_shared_with_real_hf_config(
         "parse_afd_config",
         lambda *_args, **_kwargs: AFDConfig(
             role="ffn",
-            connector=connector,
+            connector=DEEPEP_M2N_CONNECTOR,
             compute_gate_on_attention=True,
         ),
     )
@@ -799,3 +788,268 @@ def test_ffn_omits_attention_owned_shared_with_real_hf_config(
     assert native_configs[0] is not original
     assert native_configs[0].n_shared_experts is None
     assert original.n_shared_experts == 1
+
+
+@pytest.mark.parametrize("cls_name", ["AFDDeepseekV2Model", "AFDDeepseekV2ForCausalLM"])
+def test_deepseek_v2_exposes_routed_experts_and_router_logits_hooks(cls_name):
+    """V2 serves routed-experts connectors and GPU P2P with the gate on Attention.
+
+    Why: the routed-experts runner reads ``get_routed_experts`` and the GPU FFN
+    runner drives experts through the router-logits hooks; both fail only at
+    serving time if V2 stops opting in.
+    """
+    cls = getattr(adapter, cls_name)
+    for hook in (
+        "get_routed_experts",
+        "compute_experts_output",
+        "get_experts_routing_spec",
+    ):
+        assert callable(getattr(cls, hook))
+
+
+def _make_fake_deepseek_moe_cls(
+    records: list[dict],
+    built_blocks: list[nn.Module],
+) -> type[nn.Module]:
+    class _FakeDeepseekMoE(nn.Module):
+        def __init__(
+            self,
+            *,
+            config,
+            parallel_config,
+            quant_config,
+            prefix="",
+            apply_routed_scale_to_output=False,
+        ) -> None:
+            super().__init__()
+            records.append(
+                {
+                    "config": config,
+                    "parallel_config": parallel_config,
+                    "quant_config": quant_config,
+                    "prefix": prefix,
+                    "apply_routed_scale_to_output": apply_routed_scale_to_output,
+                }
+            )
+            self.gate = GateLinear(config.hidden_size, config.n_routed_experts)
+            if config.n_shared_experts is not None:
+                self.shared_experts = nn.Linear(
+                    config.hidden_size,
+                    config.moe_intermediate_size,
+                    bias=False,
+                )
+            self.experts = SimpleNamespace(gate=self.gate, routed_experts=object())
+            built_blocks.append(self)
+
+    return _FakeDeepseekMoE
+
+
+def _deepseek_v2_routed_vllm_config(
+    *,
+    layer_count: int = 3,
+    first_k_dense_replace: int = 1,
+    n_shared_experts: int = 1,
+    use_sequence_parallel_moe: bool = False,
+):
+    hf_config = DeepseekV2Config(
+        hidden_size=16,
+        intermediate_size=32,
+        moe_intermediate_size=8,
+        num_hidden_layers=layer_count,
+        first_k_dense_replace=first_k_dense_replace,
+        n_routed_experts=4,
+        n_shared_experts=n_shared_experts,
+        num_experts_per_tok=2,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        kv_lora_rank=8,
+        qk_nope_head_dim=4,
+        qk_rope_head_dim=4,
+        v_head_dim=4,
+        topk_method="noaux_tc",
+        vocab_size=32,
+    )
+    vllm_config = _vllm_config(layer_count=layer_count)
+    vllm_config.additional_config = {
+        "afd": {
+            "role": "ffn",
+            "connector": DEEPEP_M2N_CONNECTOR,
+            "compute_gate_on_attention": True,
+        }
+    }
+    vllm_config.model_config.hf_config = hf_config
+    vllm_config.model_config.hf_text_config = hf_config
+    vllm_config.parallel_config.use_sequence_parallel_moe = use_sequence_parallel_moe
+    return vllm_config, hf_config
+
+
+def test_routed_experts_shell_builds_only_moe_blocks_without_shared_experts(
+    monkeypatch,
+    cuda_construction_env,
+) -> None:
+    vllm_config, original = _deepseek_v2_routed_vllm_config()
+    records: list[dict] = []
+    built_blocks: list[nn.Module] = []
+    monkeypatch.setattr(
+        adapter.native,
+        "DeepseekV2MoE",
+        _make_fake_deepseek_moe_cls(records, built_blocks),
+    )
+    monkeypatch.setattr(
+        adapter.native.rocm_aiter_ops,
+        "is_fused_moe_enabled",
+        lambda: False,
+    )
+
+    model = adapter.AFDDeepseekV2RoutedExperts(vllm_config=vllm_config)
+
+    assert [record["prefix"] for record in records] == [
+        "model.layers.1.mlp",
+        "model.layers.2.mlp",
+    ]
+    assert all(record["config"] is not original for record in records)
+    assert all(record["config"].n_shared_experts is None for record in records)
+    assert all(record["apply_routed_scale_to_output"] is True for record in records)
+    assert original.n_shared_experts == 1
+    assert list(model.model.layers[0].parameters()) == []
+    assert list(model.model.layers[0].children()) == []
+    assert not any("shared_experts" in name for name in _parameter_names(model))
+    assert model.get_experts_layer_indices() == (1, 2)
+    assert model.get_routed_experts(1) is built_blocks[0].experts.routed_experts
+    assert model.get_routed_experts(2) is built_blocks[1].experts.routed_experts
+    with pytest.raises(ValueError, match="not an MoE layer"):
+        model.get_routed_experts(0)
+
+
+@pytest.mark.parametrize(
+    ("weight_name", "expected_unused"),
+    [
+        ("model.embed_tokens.weight", True),
+        ("model.norm.weight", True),
+        ("lm_head.weight", True),
+        ("model.layers.1.self_attn.q_proj.weight", True),
+        ("model.layers.0.mlp.gate_proj.weight", True),
+        ("model.layers.0.mlp.experts.0.gate_proj.weight", True),
+        ("model.layers.1.mlp.shared_experts.gate_proj.weight", True),
+        ("model.layers.3.mlp.experts.0.gate_proj.weight", True),
+        ("mtp.layers.1.mlp.experts.0.gate_proj.weight", True),
+        ("model.layers.1.mlp.experts.0.gate_proj.weight", False),
+        ("model.layers.2.mlp.experts.0.down_proj.weight", False),
+        ("model.layers.1.mlp.gate.weight", False),
+        ("model.layers.1.mlp.gate.e_score_correction_bias", False),
+    ],
+)
+def test_routed_experts_shell_checkpoint_weight_filter(
+    monkeypatch,
+    cuda_construction_env,
+    weight_name: str,
+    expected_unused: bool,
+) -> None:
+    vllm_config, _ = _deepseek_v2_routed_vllm_config()
+    monkeypatch.setattr(
+        adapter.native,
+        "DeepseekV2MoE",
+        _make_fake_deepseek_moe_cls([], []),
+    )
+    model = adapter.AFDDeepseekV2RoutedExperts(vllm_config=vllm_config)
+
+    assert model.is_unused_checkpoint_weight(weight_name) is expected_unused
+
+
+@pytest.mark.parametrize(
+    ("device_type", "use_sp_moe", "unsupported_feature", "message"),
+    [
+        ("npu", False, None, "CUDA"),
+        ("cuda", True, None, "sequence-parallel MoE"),
+        ("cuda", False, "lora_config", "DeepSeek does not support LoRA"),
+        (
+            "cuda",
+            False,
+            "speculative_config",
+            "DeepSeek does not support speculative decoding",
+        ),
+    ],
+    ids=["non-cuda", "sequence-parallel-moe", "lora", "speculative-decoding"],
+)
+def test_routed_experts_shell_rejects_unsupported_config_before_building(
+    monkeypatch,
+    construction_env,
+    device_type: str,
+    use_sp_moe: bool,
+    unsupported_feature: str | None,
+    message: str,
+) -> None:
+    vllm_config, _ = _deepseek_v2_routed_vllm_config(
+        use_sequence_parallel_moe=use_sp_moe
+    )
+    if unsupported_feature is not None:
+        setattr(vllm_config, unsupported_feature, SimpleNamespace())
+    records: list[dict] = []
+    monkeypatch.setattr(
+        adapter.native,
+        "current_platform",
+        SimpleNamespace(device_type=device_type),
+    )
+    monkeypatch.setattr(
+        adapter.native,
+        "DeepseekV2MoE",
+        _make_fake_deepseek_moe_cls(records, []),
+    )
+
+    with pytest.raises(RuntimeError, match=message):
+        adapter.AFDDeepseekV2RoutedExperts(vllm_config=vllm_config)
+
+    assert records == []
+
+
+def test_routed_experts_shell_matches_role_aware_ffn_moe_construction(
+    monkeypatch,
+    construction_env,
+) -> None:
+    vllm_config, original = _deepseek_v2_routed_vllm_config()
+    monkeypatch.setattr(
+        adapter.native,
+        "current_platform",
+        SimpleNamespace(device_type="cuda"),
+    )
+    _patch_model_constructor_dependencies(monkeypatch, construction_env)
+    records: list[dict] = []
+    monkeypatch.setattr(
+        adapter.native,
+        "DeepseekV2MoE",
+        _make_fake_deepseek_moe_cls(records, []),
+    )
+
+    shell = adapter.AFDDeepseekV2RoutedExperts(vllm_config=vllm_config)
+    shell_records = list(records)
+    records.clear()
+    full_model = adapter.AFDDeepseekV2Model(vllm_config=vllm_config, prefix="model")
+    full_records = list(records)
+
+    assert shell.get_experts_layer_indices() == (1, 2)
+    assert shell.get_experts_layer_indices() == full_model.get_experts_layer_indices()
+    assert [r["prefix"] for r in shell_records] == [
+        "model.layers.1.mlp",
+        "model.layers.2.mlp",
+    ]
+    shell_calls = [
+        (r["prefix"], r["config"].n_shared_experts, r["apply_routed_scale_to_output"])
+        for r in shell_records
+    ]
+    full_calls = [
+        (r["prefix"], r["config"].n_shared_experts, r["apply_routed_scale_to_output"])
+        for r in full_records
+    ]
+    assert shell_calls == full_calls
+    assert all(r["config"] is not original for r in (*shell_records, *full_records))
+    assert all(r["config"].n_shared_experts is None for r in shell_records)
+    assert original.n_shared_experts == 1
+
+    shell_names = _parameter_names(shell)
+    full_names = _parameter_names(full_model)
+    assert shell_names
+    assert any(name.startswith("embed_tokens.") for name in full_names)
+    assert any(name.startswith("norm.") for name in full_names)
+    assert any(name.startswith("layers.0.") for name in full_names)
+    forbidden = ("embed_tokens", "norm", "lm_head", "shared_experts", "layers.0.")
+    assert not any(token in name for name in shell_names for token in forbidden)

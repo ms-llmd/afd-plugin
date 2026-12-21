@@ -1,3 +1,42 @@
+---
+title: Routed-only CAM asynchronous operators
+kind: design
+status: draft
+owners:
+  - "@hsliuustc0106"
+  - "@jiangkuaixue123"
+  - "@francisleely"
+primary_code_paths: []
+related_code_paths:
+  - "csrc/npu/ascend_kernels/afd_async_dispatch_send/**"
+  - "csrc/npu/ascend_kernels/afd_async_dispatch_recv/**"
+  - "csrc/npu/ascend_kernels/afd_async_combine_send/**"
+  - "csrc/npu/ascend_kernels/afd_async_combine_recv/**"
+  - "csrc/npu/pybind/afd_async_bindings.cpp"
+  - "afd_plugin/compat/npu/ops.py"
+  - "afd_plugin/connectors/npu/async_cam.py"
+depends_on:
+  - "../module/execution_platforms.md"
+  - "../module/connector_contracts.md"
+validation_paths:
+  - "tests/unit/compat/test_ascend_ops.py"
+  - "tests/unit/package/test_afd_async_build.py"
+  - "tests/npu/test_afd_async_ops.py"
+  - "tests/npu/test_afd_async_harness.py"
+  - "tests/npu/test_afd_async_golden.py"
+  - "tests/npu/test_afd_async_performance.py"
+  - "tests/npu/afd_async_precision.py"
+  - "tests/npu/afd_async_performance.py"
+upstream_refs:
+  - "NPU target: vLLM 0.34.0 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca"
+  - "vLLM-Ascend target 7dcdb690caf879a17ab07382880d5773f5202e20"
+verified_platform_refs:
+  - "Ascend A3/910C routed-only CAM operator checks in tests/npu/README.md"
+related_issues:
+  - "#369"
+last_reviewed: 2026-12-07
+---
+
 # Routed-only CAM asynchronous operators
 
 The AFD native package contains four experimental asynchronous communication
@@ -59,13 +98,12 @@ Use a matching Ascend development environment and the normal package build:
 
 ```bash
 SOC_VERSION=910c AFD_BUILD_ASCEND_OPS=1 \
-  pip install -e . -v --no-build-isolation
+  python -m pip install -v --no-build-isolation --no-deps -e .
 ```
 
-For 910C, the registry selects A2E/E2A and all four routed-only operators.
-For 950, only A2E/E2A are selected, and the async PyTorch registrations are not
-compiled. `setup.py` passes the same `SOC_VERSION` to the ACLNN build and
-the extension CMake configuration (`AFD_SOC_VERSION`).
+The 910C build selects A2E/E2A and all four routed-only operators.
+`setup.py` passes the same `SOC_VERSION` to the ACLNN build and the
+extension CMake configuration (`AFD_SOC_VERSION`).
 
 `AFD_SKIP_ACLNN_BUILD=1` requires an existing, matching AFD vendor package
 with all four async ACLNN symbols. Rebuild the complete operator package after
@@ -165,21 +203,20 @@ collisions, and propagation of the SOC into the extension build:
 ```bash
 python -m pytest -q \
   tests/unit/package/test_ascend_build_files.py \
-  tests/unit/package/test_cam_async_build.py \
+  tests/unit/package/test_afd_async_build.py \
   tests/unit/compat/test_ascend_ops.py
 ```
 
-Run the dedicated Meta binding tests with a built 910C extension and its
+Run the dedicated Meta binding tests with the built extension and its
 matching torch-npu/CANN libraries:
 
 ```bash
 SOC_VERSION=910c python -m pytest -q -ra \
-  tests/npu/test_cam_async_ops.py
+  tests/npu/test_afd_async_ops.py
 ```
 
-Missing dependencies or an unspecified target SOC are reported as skips, not
-NPU validation. An installed 910C extension missing a required operator fails
-the tests.
+With a 950 build, `SOC_VERSION=950` checks that its extension omits the four
+910C compact registrations. Both checks require the matching compiled extension.
 
 Before claiming device support, record the exact AFD revision, CANN/HCCL,
 torch-npu and PyTorch versions, device IDs, topology, commands, logs, and
@@ -191,11 +228,10 @@ cleanup results. Validate all four phases together, including:
   and empty MoE ranks, plus repeated use of the same communication windows.
 - Inference rejection paths, invalid metadata, timeout/abort behavior, and
   completion flags under the intended caller lifecycle.
-- Rebuilding and loading with existing A2E/E2A operators, with the 950 build
-  continuing to exclude these 910C-only operators.
+- Rebuilding and loading alongside A2E/E2A on 910C.
 
 The standalone device check is
-`tests/e2e/operators/async_cam_roundtrip.py`. Run it with `torchrun` using
+`tests/npu/afd_async_precision.py`. Run it with `torchrun` using
 TP1/2/4 plus two FFN ranks, both FP16/BF16, and quantization off/on. Each run
 compares against an independent CPU weighted-sum/quantization reference and
 covers sparse/empty ranks, multiple chunks and repeated window reuse. Model

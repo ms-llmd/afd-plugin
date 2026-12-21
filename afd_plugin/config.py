@@ -19,6 +19,7 @@ if TYPE_CHECKING:
 
 AFD_ADDITIONAL_CONFIG_KEY: Final[str] = "afd"
 AFD_ASYNC_CONNECTOR: Final[str] = "CAMAsyncAFDConnector"
+MEGA_CONNECTOR: Final[str] = "CAMAsyncMegaAFDConnector"
 CAMP2P_CONNECTOR: Final[str] = "CAMP2pAFDConnector"
 DEEPEP_M2N_CONNECTOR: Final[str] = "DeepEPM2NAFDConnector"
 # afdEP M2N with an optional async mode (``async: true``); with ``async: false``
@@ -34,6 +35,7 @@ ASYNC_AFDEP_IDLE_SLEEP_US_KEY: Final[str] = "idle_sleep_us"
 # Connectors that accept ``async: true``.
 AFD_ASYNC_CONNECTORS: Final[tuple[str, ...]] = (
     AFD_ASYNC_CONNECTOR,
+    MEGA_CONNECTOR,
     ASYNC_AFDEP_CONNECTOR,
 )
 AFDRole = Literal["attention", "ffn"]
@@ -43,6 +45,7 @@ SUPPORTED_AFD_CONNECTORS: Final[tuple[str, ...]] = (
     "P2pNcclAFDConnector",
     DEEPEP_M2N_CONNECTOR,
     CAMP2P_CONNECTOR,
+    MEGA_CONNECTOR,
     AFD_ASYNC_CONNECTOR,
     ASYNC_AFDEP_CONNECTOR,
 )

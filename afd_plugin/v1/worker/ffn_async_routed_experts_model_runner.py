@@ -9,9 +9,7 @@ import time
 from collections.abc import Callable
 
 import torch
-from vllm.compilation.monitor import set_cudagraph_capturing_enabled
 from vllm.config import VllmConfig
-from vllm.distributed.parallel_state import graph_capture
 
 from afd_plugin.connectors import AFDConnectorBase
 from afd_plugin.connectors.gpu.deepep_m2n.async_connector import AsyncAfdEPConnector
@@ -36,7 +34,7 @@ class GPUFFNAsyncRoutedExpertsModelRunner(GPUFFNRoutedExpertsModelRunner):
     kernels and grows the allocator, so nothing is warmed on fake rows. With
     CUDA graphs on, the runner then captures one whole-step graph (capture
     launches nothing, so it needs no peers) and replays it for every later
-    step. The serving loop is the connector-driven one CAM uses:
+    step. It runs only on the standalone FFN service, whose backend calls
     ``execute_connector_driven_step`` until it returns False, then ``drain``,
     with the connector's default ``FFNExecutionSession``.
     """
@@ -52,7 +50,7 @@ class GPUFFNAsyncRoutedExpertsModelRunner(GPUFFNRoutedExpertsModelRunner):
         self.session = self.connector.ffn_session()
         self._first_step = True
         self._steps_done = 0
-        self._stage_ids: tuple[int, ...] = ()
+        self._stage_ids: list[int] = []
 
     def _check_connector(self, connector: AFDConnectorBase) -> None:
         if not (
@@ -72,14 +70,14 @@ class GPUFFNAsyncRoutedExpertsModelRunner(GPUFFNRoutedExpertsModelRunner):
     def initialize_afd_connector(self) -> None:
         super().initialize_afd_connector()
         # Lanes are contiguous from 0; every lane runs every step.
-        self._stage_ids = tuple(range(self.async_connector.num_lanes))
+        self._stage_ids = list(range(self.async_connector.num_lanes))
 
     def request_stop(self) -> int:
         """Propose (or adopt) the step after which every rank stops."""
         return self.async_connector.request_stop()
 
     def _step(self) -> None:
-        self._run_routed_step(self._stage_ids)
+        self._run_step(self._stage_ids)
 
     @torch.inference_mode()
     def execute_connector_driven_step(
@@ -120,19 +118,13 @@ class GPUFFNAsyncRoutedExpertsModelRunner(GPUFFNRoutedExpertsModelRunner):
         self.session.drain(self._step)
 
     def _capture_step_graph(self) -> None:
+        # Captured as the sync runner captures its graphs (shared pool).
         if self._graph_memory_pool is None:
             self._graph_memory_pool = torch.cuda.graph_pool_handle()
         graph = torch.cuda.CUDAGraph()
         start = time.perf_counter()
-        set_cudagraph_capturing_enabled(True)
-        try:
-            with (
-                graph_capture(device=self.device),
-                torch.cuda.graph(graph, pool=self._graph_memory_pool),
-            ):
-                self._step()
-        finally:
-            set_cudagraph_capturing_enabled(False)
+        with torch.cuda.graph(graph, pool=self._graph_memory_pool):
+            self._step()
         self._cuda_graphs[ASYNC_STEP_GRAPH_KEY] = {"graph": graph}
         logger.info(
             "AsyncAfdEP FFN captured its %d-lane step graph in %.1f s",

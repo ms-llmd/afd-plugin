@@ -78,10 +78,12 @@ class FakeRoutedConnector(AFDRoutedExpertsConnector):
     def close(self) -> None:
         self.events.append(("close",))
 
-    def init_afd_connector(self, *, moe_layer_indices=None, local_experts=None):
+    max_received_rows = (16, 1)
+
+    def init_afd_connector(self, *, moe_layer_indices=None, experts_spec=None):
         self.init_kwargs = {
             "moe_layer_indices": moe_layer_indices,
-            "local_experts": local_experts,
+            "experts_spec": experts_spec,
         }
         self.initialized = True
 
@@ -109,8 +111,8 @@ class FakeRoutedConnector(AFDRoutedExpertsConnector):
             ),
         )
 
-    def run_experts(self, payload, weights):
-        self.events.append(("run", payload.hidden_states, weights))
+    def run_experts(self, payload, experts):
+        self.events.append(("run", payload.hidden_states, experts))
         return f"out({payload.hidden_states})"
 
     def send_ffn_output(self, ffn_output, context, **kwargs) -> None:
@@ -127,27 +129,28 @@ class ProxyConnector:
     def send_attn_output(self, hidden_states, context, **kwargs) -> None:
         self.events.append(("send", hidden_states, context, kwargs))
 
-    def recv_ffn_output(self, *, ref_tensor, ubatch_idx):
+    def recv_ffn_output(self, *, ref_tensor, ubatch_idx, context=None):
         self.events.append(("recv", ref_tensor, ubatch_idx))
         return ref_tensor * 0.25
 
 
-def install_proxy_context(monkeypatch, events, *, stage_idx=2):
+def install_proxy_context(monkeypatch, events, *, stage_idx=2, yield_module=None):
     connector = ProxyConnector(events)
     afd_metadata = SimpleNamespace(connector=connector, stage_idx=9)
+    forward_context = SimpleNamespace(ubatch_idx=stage_idx)
     from afd_plugin.model_executor.ffn import remote
 
     def record_yield(hidden_states, *, role):
         events.append(("yield", hidden_states, role))
+        # A DBO yield resumes in the other microbatch's context.
+        forward_context.ubatch_idx = stage_idx + 1
         return hidden_states
 
     monkeypatch.setattr(
         remote, "get_afd_metadata_from_forward_context", lambda: afd_metadata
     )
-    monkeypatch.setattr(
-        remote, "get_forward_context", lambda: SimpleNamespace(ubatch_idx=stage_idx)
-    )
-    monkeypatch.setattr(remote, "maybe_apply_dbo_yield", record_yield)
+    monkeypatch.setattr(remote, "get_forward_context", lambda: forward_context)
+    monkeypatch.setattr(yield_module or remote, "maybe_apply_dbo_yield", record_yield)
     return afd_metadata
 
 

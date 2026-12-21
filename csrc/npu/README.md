@@ -12,6 +12,9 @@ and `afd_async_combine_recv`, under the same `torch.ops.afd_ascend` namespace.
 Their compact protocol is documented in
 [the routed-only operator guide](../../docs/design/npu/cam_async_routed_ops.md).
 
+The compact operators retain the upstream MIT and Huawei notices from their
+original import. [License](../../LICENSE) · [PR #361](https://github.com/vllm-project/afd-plugin/pull/361)
+
 The NPU native sources live in this directory:
 
 ```text
@@ -31,7 +34,8 @@ ascend_kernels/
   cmake_files/             # cmake/, op_host/, op_kernel/ build fragments
   a2e/{op_api,op_host,op_kernel}
   e2a/{op_api,op_host,op_kernel}
-  afd_async_*/{op_api,op_host,op_kernel}  # four routed-only ops
+  afd_async_{dispatch,combine}_{send,recv}/  # 910C compact CAM operators
+  afd_async_{atten_send,mega_ffn,atten_recv}_arch35/  # 950 async Mega operators
   grouped_matmul_swiglu_quant_v2_layered/{op_api,op_host,op_kernel}
   grouped_matmul_layered/{op_api,op_host,op_kernel}
   utils/op_host/           # CAM host logging/check/tiling-base headers
@@ -93,8 +97,8 @@ environment; pip's isolated build environment may not include CANN-provided
 Python modules or packages such as `numpy`, `cmake`, and `tbe`.
 
 ```bash
-SOC_VERSION=910c \
-pip install -e . -v --no-build-isolation
+SOC_VERSION=910c AFD_BUILD_ASCEND_OPS=1 \
+python -m pip install -v --no-build-isolation --no-deps -e .
 ```
 
 Common environment variables:
@@ -104,14 +108,18 @@ Common environment variables:
 - `TORCH_NPU_PATH`: optional path to the `torch_npu` package.
 - `SOC_VERSION`: `910c`, `ascend910_93*`, and `ascend910_9392` build
   A2E/E2A plus the four routed-only CAM operators for Ascend 910C.
-  `950`, `ascend950*`, and `Ascend950*` build only A2E/E2A for Atlas A5
-  (`ascend950`); the new CAM PyTorch registrations are also excluded.
+  `950`, `ascend950*`, and `Ascend950*` build A2E/E2A and the three
+  async Mega operators for Atlas A5.
 - `MAX_JOBS`: number of parallel CMake build jobs for the PyTorch extension.
 - `AFD_BUILD_JOBS`: number of parallel CMake build jobs for the ACLNN operator
   project. Defaults to `8`.
 - `CMAKE_BUILD_TYPE`: ACLNN operator build type, `Release` (default) or `Debug`.
 - `AFD_SKIP_ACLNN_BUILD=1`: skip rebuilding the ACLNN operator package and
   build the PyTorch extension against an existing custom-op installation.
+  At async CAM startup, each worker checks the four compact operator schemas
+  and resolves their eight ACLNN execution and workspace-query symbols before
+  joining the CAM communication group. If the installed library is stale,
+  the error identifies its path and missing symbols.
 
 The setup flow calls:
 
@@ -125,6 +133,8 @@ csrc/npu/scripts/compile_ascend_proj.sh # msopgen + cmake for one SOC generation
 generated `CMakePresets.json` through `scripts/set_conf.py`, then emits a
 deterministically named run package at `csrc/npu/output/AFD_<soc>.run`.
 
+For 950, `select_ops.py` accepts the three async Mega operator names with or
+without the `_arch35` source-directory suffix.
 Staging copies each selected operator's `op_host/`, `op_kernel/`, and `op_api/`
 trees recursively, so operators that keep sources in nested directories (for
 example `grouped_matmul_swiglu_quant_v2_layered`, whose tiling implementation
@@ -155,9 +165,12 @@ AFD custom ops must coexist with vLLM-Ascend in the same process:
   vLLM-Ascend's `torch.ops._C_ascend` namespace.
 - The CANN custom-op package is installed under the AFD vendor path,
   `afd_plugin/_cann_ops_custom/vendors/afd-plugin/...`.
-- The loader uses the package-local `libcust_opapi.so` path through
-  `AFD_CUST_OPAPI_LIB_PATH`; it must not rely on a bare
-  `dlopen("libcust_opapi.so")`.
+- The loader opens the package-local API through `AFD_CUST_OPAPI_LIB_PATH`.
+  The 950 wheel installs it as `libafd_cust_opapi.so` and appends the AFD vendor
+  after existing vendors in `ASCEND_CUSTOM_OPP_PATH` during plugin registration.
+  Native Ascend operators retain their own API lookup, including the
+  DeepSeek-V4 sparse-attention metadata implementation. The 910C package
+  and older installations use `libcust_opapi.so`.
 
 Load the extension at runtime with:
 
@@ -175,10 +188,32 @@ and library paths from the activated environment. The
 [standalone guide](../../docs/npu/STANDALONE_FFN_SERVICE.md#launch) shows the
 paired vendor setup.
 
+## Mega source notices
+
+Mega keeps original CANN notices on imported code and uses separate MIT
+blocks for split/AFD adaptations. Newly written protocol helpers, ACLNN
+forwarders and module registration use MIT; framework Python remains Apache-2.0.
+See [source boundaries and header references](ascend_kernels/SOURCE_NOTES.md)
+for the file categories, UMDK reference revision and packaged license texts.
+
 ## Current Scope
 
+The three A5 async Mega operators keep five shared protocol/host headers
+in `ascend_kernels/mega_utils`: layer selection, sequence limit, sequence ring,
+MTE window and host compatibility. Build them against a CANN 9.2+
+installation that includes the ops-transformer source headers under
+`opp/built-in/op_impl/ai_core/tbe/impl/ops_transformer/ascendc/common`:
+Blaze, Tensor API (both `include` and `impl`), and the MC2/OpBase kernel
+headers in `op_kernel`. Host tiling also requires
+`op_common/op_host/util/math_util.h` from the SDK `include` or `pkg_inc`
+directory. Set `ASCEND_CANN_PACKAGE_PATH` to that installation. CMake checks
+the required entry headers and reports missing components before OPC runs.
+The split operators and `_C_afd_async_mega` extension share the same flat utility
+directory. SDK header/interface compatibility still requires an A5 build and
+runtime check; header discovery alone does not establish compatibility.
+
 A2E/E2A serve `CAMP2pAFDConnector`. `CAMAsyncAFDConnector` uses the plugin's
-910C routed-only CAM operators; see the [operator contract](../../docs/design/npu/cam_async_routed_ops.md).
+compact routed-only CAM operators; see the [operator contract](../../docs/design/npu/cam_async_routed_ops.md).
 The standalone FFN entry point reuses this protocol and connector; see
 [the standalone service guide](../../docs/npu/STANDALONE_FFN_SERVICE.md).
 
