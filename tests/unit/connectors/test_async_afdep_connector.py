@@ -6,7 +6,6 @@ filler order and the agreed stop step."""
 from __future__ import annotations
 
 import contextlib
-from types import SimpleNamespace
 
 import pytest
 
@@ -17,6 +16,8 @@ from afd_plugin.config import afd_config_from_mapping  # noqa: E402
 from afd_plugin.connectors import AFDConnectorFactory  # noqa: E402
 from afd_plugin.connectors.base import AFDConnectorStoppedError  # noqa: E402
 from tests.unit.fakes.afdep import (  # noqa: E402
+    FakeStore,
+    RecordingLanes,
     install_fake_afdep,
     uninstall_fake_afdep,
 )
@@ -46,8 +47,6 @@ DBO_LANES = 2
 def _connector(
     role: str,
     *,
-    connector: str = "AsyncAfdEPConnector",
-    async_dp: bool = True,
     num_ubatches: int = DBO_LANES,
     extra: dict | None = None,
     role_rank: int = 0,
@@ -58,33 +57,11 @@ def _connector(
         role_rank,
         extra or {},
         port=12345,
-        connector=connector,
-        async_dp=async_dp,
+        connector="AsyncAfdEPConnector",
         num_ubatches=num_ubatches,
     )
     afd_config = afd_config_from_mapping(vllm_config.additional_config["afd"])
     return AFDConnectorFactory.create_connector(0, 0, vllm_config, afd_config)
-
-
-class _Store:
-    """The bootstrap rendezvous store's key/value semantics."""
-
-    def __init__(self) -> None:
-        self.data: dict[str, bytes] = {}
-
-    def check(self, keys):
-        return all(key in self.data for key in keys)
-
-    def get(self, key):
-        return self.data[key]
-
-    def set(self, key, value):
-        self.data[key] = value.encode()
-
-    def compare_set(self, key, expected, desired):
-        if self.data.get(key, b"") == expected.encode():
-            self.data[key] = desired.encode()
-        return self.data[key]
 
 
 class _Stream:
@@ -96,41 +73,6 @@ class _Stream:
 
     def wait_event(self, event) -> None:
         return None
-
-
-class _Lane:
-    """afdEP-comm ``Buffer`` stand-in logging each exchange on the wire."""
-
-    topk_idx_dtype = torch.int64
-
-    def __init__(self, index: int, log: list) -> None:
-        self.index, self._log, self._rows = index, log, 0
-
-    def source_dispatch(
-        self, x, ids, weights, x_scale=None, *, bucket, read_host_counts
-    ):
-        self._rows = x.shape[0]
-        self._log.append((f"D{self.index}", x.shape[0], bucket, read_host_counts))
-
-    def source_collect(self):
-        self._log.append((f"C{self.index}",))
-        return torch.zeros((self._rows, M2N_HIDDEN_SIZE), dtype=torch.bfloat16)
-
-    def worker_receive(self, *, bucket, read_host_counts):
-        self._log.append((f"D{self.index}", 0, bucket, read_host_counts))
-        return SimpleNamespace(handle=SimpleNamespace(recv_shape=(0, M2N_HIDDEN_SIZE)))
-
-    def worker_reply(self, rows, receipt):
-        self._log.append((f"C{self.index}",))
-
-
-class _Lanes(list):
-    def __init__(self, lanes, log: list) -> None:
-        super().__init__(lanes)
-        self._log = log
-
-    def close(self) -> None:
-        self._log.append(("lanes_close",))
 
 
 @pytest.fixture
@@ -145,16 +87,16 @@ def cpu_cuda(monkeypatch):
     monkeypatch.setattr(m2n_module, "_keep_alive_on", lambda stream, *tensors: None)
 
 
-def _ready(role: str, log: list, store: _Store | None = None, role_rank: int = 0):
+def _ready(role: str, log: list, store: FakeStore | None = None, role_rank: int = 0):
     """An async connector in the state ``init_afd_connector`` leaves, without
     communicating: recording lanes, the fixed plan and the step counter."""
     connector = _connector(role, role_rank=role_rank)
     connector.device = torch.device("cpu")
     connector.capacity_tokens_per_rank = connector.capacity_tokens_per_rank or 64
-    connector.lanes = _Lanes([_Lane(i, log) for i in range(DBO_LANES)], log)
+    connector.lanes = RecordingLanes(DBO_LANES, log)
     connector.lane_streams = [_Stream(f"lane{i}") for i in range(DBO_LANES)]
     connector.stage_plans = connector._initial_stage_plans()
-    connector.bootstrap_store = store or _Store()
+    connector.bootstrap_store = store or FakeStore()
     connector._num_moe_layers = NUM_MOE_LAYERS
     if role == "attention":
         connector._dispatch_count = torch.zeros((), dtype=torch.int64)
@@ -189,7 +131,6 @@ def test_async_mode_is_connector_driven_with_one_bucket(cpu_cuda, role):
 
     capacity = connector.capacity_tokens_per_rank
     assert connector.control_plane is None
-    assert connector.connector_driven is True
     assert log == [
         ("D0", 0, capacity, False),
         ("C0",),
@@ -201,31 +142,27 @@ def test_async_mode_is_connector_driven_with_one_bucket(cpu_cuda, role):
 
 
 @pytest.mark.parametrize(
-    ("kwargs", "message"),
+    ("kwargs", "error"),
     [
+        ({"extra": {"capacity_tokens_per_rank": M2N_MAX_NUM_BATCHED_TOKENS}}, None),
         ({"num_ubatches": 1}, "needs 2 lanes"),
         ({"extra": {"capacity_tokens_per_rank": 64}}, "capacity_tokens_per_rank"),
         ({"extra": {"idle_sleep_us": -1}}, "idle_sleep_us"),
     ],
+    ids=["whole-step-capacity", "one-lane", "small-capacity", "negative-sleep"],
 )
-def test_async_mode_rejects_unsupported_deployments(kwargs, message):
+def test_async_mode_deployment_limits(kwargs, error):
     """Async mode needs DBO (two lanes), a capacity that holds a whole step
-    on one micro-batch, and a non-negative idle sleep.
+    (max-num-batched-tokens) on one micro-batch, and a non-negative idle sleep.
 
     Why: the FFN serves both lanes every step at one fixed bucket; anything
     else would hang or overflow the buffers.
     """
-    with pytest.raises(ValueError, match=message):
+    if error is None:
         _connector("attention", **kwargs)
-
-
-def test_capacity_check_uses_the_whole_step_budget():
-    """An Attention capacity at max-num-batched-tokens is accepted."""
-    connector = _connector(
-        "attention", extra={"capacity_tokens_per_rank": M2N_MAX_NUM_BATCHED_TOKENS}
-    )
-
-    assert connector.capacity_tokens_per_rank == M2N_MAX_NUM_BATCHED_TOKENS
+    else:
+        with pytest.raises(ValueError, match=error):
+            _connector("attention", **kwargs)
 
 
 # ---------------------------------------------------------------------------
@@ -233,44 +170,37 @@ def test_capacity_check_uses_the_whole_step_budget():
 # ---------------------------------------------------------------------------
 
 
-def test_unsplit_forward_fills_lane_one_in_dbo_order(cpu_cuda, monkeypatch):
-    """A forward vLLM did not split issues ``D0 D1(empty) C0 C1(empty)`` per
-    MoE layer, all at the capacity bucket.
+@pytest.mark.parametrize(
+    ("dbo", "stages"),
+    [(False, (0,)), (True, (0, 1))],
+    ids=["unsplit-fills-lane-1", "dbo-micro-batches"],
+)
+def test_attention_issues_both_lanes_every_layer(cpu_cuda, monkeypatch, dbo, stages):
+    """Every MoE layer issues ``D0 D1 C0 C1`` at the capacity bucket: a
+    forward vLLM did not split (stage 0 only) fills lane 1 with an empty
+    exchange; DBO micro-batches dispatch their own lanes and get no filler.
 
     Why: the FFN serves both lanes on every layer; a missing lane-1 exchange
     leaves it waiting on the GPU.
     """
-    monkeypatch.setattr(async_module, "dbo_enabled", lambda: False)
+    monkeypatch.setattr(async_module, "dbo_enabled", lambda: dbo)
     log: list = []
     connector = _ready("attention", log)
     capacity = connector.capacity_tokens_per_rank
+    hidden = torch.zeros((3, M2N_HIDDEN_SIZE), dtype=torch.bfloat16)
+    topk = torch.zeros((3, 8), dtype=torch.int64)
 
-    _attention_layer(connector, tokens=3)
+    for stage in stages:
+        connector.dispatch_attention(hidden, topk, topk.float(), stage)
+    for stage in stages:
+        connector.combine_attention(torch.empty_like(hidden), stage)
 
     assert log == [
         ("D0", 3, capacity, False),
-        ("D1", 0, capacity, False),
+        ("D1", 3 if dbo else 0, capacity, False),
         ("C0",),
         ("C1",),
     ]
-
-
-def test_dbo_micro_batches_use_their_own_lanes_without_filler(cpu_cuda, monkeypatch):
-    """Inside DBO micro-batch threads each stage dispatches its own lane and
-    no empty exchange is added."""
-    monkeypatch.setattr(async_module, "dbo_enabled", lambda: True)
-    log: list = []
-    connector = _ready("attention", log)
-    hidden = torch.zeros((2, M2N_HIDDEN_SIZE), dtype=torch.bfloat16)
-    topk = torch.zeros((2, 8), dtype=torch.int64)
-
-    for stage in range(DBO_LANES):
-        connector.dispatch_attention(hidden, topk, topk.float(), stage)
-    for stage in range(DBO_LANES):
-        connector.combine_attention(torch.empty_like(hidden), stage)
-
-    assert [entry[0] for entry in log] == ["D0", "D1", "C0", "C1"]
-    assert all(entry[1] == 2 for entry in log if entry[0].startswith("D"))
 
 
 # ---------------------------------------------------------------------------
@@ -286,7 +216,7 @@ def test_first_stop_proposal_wins(cpu_cuda, monkeypatch):
     collective close.
     """
     monkeypatch.setattr(async_module, "dbo_enabled", lambda: False)
-    store = _Store()
+    store = FakeStore()
     attention = _ready("attention", [], store)
     ffn = _ready("ffn", [], store)
     for _ in range(3 * NUM_MOE_LAYERS):
@@ -304,7 +234,7 @@ def test_attention_refuses_a_step_after_the_agreed_stop(cpu_cuda, monkeypatch):
     """With the stop step agreed, a forward is allowed while the rank has
     issued fewer steps, and refused once it has issued S."""
     monkeypatch.setattr(async_module, "dbo_enabled", lambda: False)
-    store = _Store()
+    store = FakeStore()
     store.set(async_module.STOP_STEP_KEY, "1")
     connector = _ready("attention", [], store)
     connector.request_stop()
@@ -319,7 +249,7 @@ def test_attention_refuses_a_step_after_the_agreed_stop(cpu_cuda, monkeypatch):
         pass
 
 
-def _arrive_all(store: _Store) -> None:
+def _arrive_all(store: FakeStore) -> None:
     for world_rank in range(TOPOLOGY.world_size):
         store.set(f"{async_module.CLOSED_KEY_PREFIX}{world_rank}", "1")
 
@@ -328,7 +258,7 @@ def test_stopping_attention_pads_empty_steps_then_closes_lanes(cpu_cuda):
     """An Attention rank behind the agreed step issues whole empty steps up
     to it, then closes the lanes collectively."""
     log: list = []
-    store = _Store()
+    store = FakeStore()
     store.set(async_module.STOP_STEP_KEY, "1")
     _arrive_all(store)
     connector = _ready("attention", log, store)
@@ -356,7 +286,7 @@ def test_ffn_closes_lanes_only_at_the_agreed_step_with_every_rank(
     """
     monkeypatch.setattr(async_module, "CLOSE_BARRIER_TIMEOUT_S", 0.0)
     log: list = []
-    store = _Store()
+    store = FakeStore()
     store.set(async_module.STOP_STEP_KEY, "2")
     if all_arrive:
         _arrive_all(store)

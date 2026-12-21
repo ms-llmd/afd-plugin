@@ -108,9 +108,9 @@ def test_valid_launch_preserves_the_model_path_and_describes_the_rank(
     assert args.skip_tokenizer_init and args.enable_ep_weight_filter
 
 
-def test_async_afdep_launch_selects_the_async_backend(launch_env, configure):
-    """Purpose: the service should accept ``AsyncAfdEPConnector`` (async mode)
-    and select the async backend for it.
+def test_async_afdep_launch_runs_two_lanes_in_async_mode(launch_env, configure):
+    """Purpose: the service should accept ``AsyncAfdEPConnector`` with DBO and
+    mark its settings async, which ``create_backend`` maps to the async backend.
 
     Why: async mode runs its FFN only on this service.
     """

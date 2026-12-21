@@ -9,6 +9,7 @@ Constructed without ``AFDConnectorBase.__init__`` (no vLLM config needed).
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
+from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import Any
 
@@ -18,7 +19,7 @@ from afd_plugin.connectors import (
     AFDTransferContext,
     AFDTransferMetadata,
 )
-from afd_plugin.connectors.base import FFNExecutionSession
+from afd_plugin.connectors.base import AFDConnectorStoppedError, FFNExecutionSession
 
 
 class FakeFFNSession(FFNExecutionSession):
@@ -156,13 +157,20 @@ def install_proxy_context(monkeypatch, events, *, stage_idx=2, yield_module=None
 
 class ConnectorDrivenConnector(FakeRoutedConnector):
     """A routed connector without a control plane: the data plane drives
-    every step (async afdEP)."""
+    every step (async afdEP). Once ``stopped`` is set, the step gate refuses
+    the next forward as after an agreed stop step."""
 
     def __init__(self) -> None:
         super().__init__()
         self.control_plane = None  # type: ignore[assignment]
         self.initialized = True
+        self.stopped = False
 
     @property
     def connector_driven(self) -> bool:
         return True
+
+    def attention_step(self):
+        if self.stopped:
+            raise AFDConnectorStoppedError("ranks agreed to stop")
+        return nullcontext()

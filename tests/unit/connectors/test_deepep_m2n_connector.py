@@ -45,6 +45,7 @@ from afd_plugin.connectors.gpu.deepep_m2n.connector import (  # noqa: E402
 from tests.unit.fakes.afdep import (  # noqa: E402
     FakeConfig,
     FakeLanes,
+    RecordingLanes,
     install_fake_afdep,
     uninstall_fake_afdep,
 )
@@ -456,33 +457,6 @@ def test_precompile_buckets(ladder, sync_min, expected):
     assert precompile_buckets(ladder, 64, sync_min) == expected
 
 
-class _RecordingLane:
-    """An afdEP-comm ``Buffer`` stand-in that records each side's calls as the
-    dispatch and combine they are on the wire."""
-
-    topk_idx_dtype = torch.int64
-
-    def __init__(self) -> None:
-        self.calls: list[tuple] = []
-
-    def source_dispatch(
-        self, x, ids, weights, x_scale=None, *, bucket, read_host_counts
-    ):
-        assert ids.dtype == self.topk_idx_dtype and weights.dtype == torch.float32
-        self.calls.append(("dispatch", bucket, read_host_counts, x.shape[0]))
-
-    def source_collect(self):
-        self.calls.append(("combine", (0, M2N_HIDDEN_SIZE)))
-
-    def worker_receive(self, *, bucket, read_host_counts):
-        self.calls.append(("dispatch", bucket, read_host_counts, 0))
-        return SimpleNamespace(handle=SimpleNamespace(recv_shape=(0, M2N_HIDDEN_SIZE)))
-
-    def worker_reply(self, rows, receipt):
-        assert tuple(rows.shape) == receipt.recv_shape
-        self.calls.append(("combine", tuple(rows.shape)))
-
-
 def test_precompile_runs_the_same_empty_steps_on_attention_and_ffn(monkeypatch):
     """Attention and FFN each run one empty dispatch and combine per lane for
     every precompile bucket, in the same order.
@@ -492,22 +466,23 @@ def test_precompile_runs_the_same_empty_steps_on_attention_and_ffn(monkeypatch):
     """
     monkeypatch.setattr(torch.cuda, "synchronize", lambda device=None: None)
     topology = M2NTopology(ffn_size=2, attn_size=2)
-    calls = {}
+    logs: dict[str, list] = {}
     for role in ("attention", "ffn"):
         connector = _connector(role, 0, topology, {"capacity_tokens_per_rank": 64})
         connector.device = torch.device("cpu")
         connector.capacity_tokens_per_rank = 64
         connector.bucket_ladder = (8, 16, 64)
-        connector.lanes = [_RecordingLane(), _RecordingLane()]
+        logs[role] = []
+        connector.lanes = RecordingLanes(2, logs[role])
         connector._precompile_dispatch_kernels()
-        calls[role] = [lane.calls for lane in connector.lanes]
 
     expected = [
         call
+        for lane in (0, 1)
         for bucket in (8, 16, 64)
-        for call in (("dispatch", bucket, True, 0), ("combine", (0, M2N_HIDDEN_SIZE)))
+        for call in ((f"D{lane}", 0, bucket, True), (f"C{lane}",))
     ]
-    assert calls["attention"] == calls["ffn"] == [expected, expected]
+    assert logs["attention"] == logs["ffn"] == expected
 
 
 def test_plan_stage_rejects_bucket_above_capacity():

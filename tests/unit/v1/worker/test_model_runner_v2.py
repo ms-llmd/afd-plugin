@@ -1839,20 +1839,6 @@ def test_npu_v4_ubatch_prepare_error_restores_native_preparation(npu_v4_ubatch_c
     assert events == []
 
 
-class _ConnectorDrivenConnector(_RecordingConnector):
-    """No control plane; the step gate refuses once ``stopped`` is set."""
-
-    def __init__(self, events: list[str]):
-        super().__init__(events)
-        self.control_plane = None
-        self.stopped = False
-
-    def attention_step(self):
-        if self.stopped:
-            raise AFDConnectorStoppedError("ranks agreed to stop")
-        return nullcontext()
-
-
 def test_v2_connector_driven_forward_skips_dp_coordination_and_control(monkeypatch):
     """A connector-driven forward runs native execution with DP coordination
     skipped and publishes no control; after the agreed stop the connector's
@@ -1863,7 +1849,7 @@ def test_v2_connector_driven_forward_skips_dp_coordination_and_control(monkeypat
     """
     events: list[str] = []
     runner = _runner_for_metadata(events, data_parallel_size=2)
-    runner.connector = _ConnectorDrivenConnector(events)
+    runner.connector = ConnectorDrivenConnector()
 
     def native_execute(self, *args, **kwargs):
         events.append(f"native skip_dp={should_skip_dp_coordination()}")
@@ -1878,14 +1864,15 @@ def test_v2_connector_driven_forward_skips_dp_coordination_and_control(monkeypat
 
     assert result == "native-result"
     assert events == ["native skip_dp=True"]
+    assert runner.connector.control_updates == []
 
 
 @pytest.mark.parametrize(
     ("connector", "stopped", "expected"),
     [
-        (ConnectorDrivenConnector(), False, ["dummy", "synchronize"]),
-        (FakeRoutedConnector(), False, ["dummy"]),
-        (ConnectorDrivenConnector(), True, ["dummy"]),
+        (ConnectorDrivenConnector, False, ["dummy", "synchronize"]),
+        (FakeRoutedConnector, False, ["dummy"]),
+        (ConnectorDrivenConnector, True, ["dummy"]),
     ],
     ids=["connector-driven-waits", "control-plane-no-wait", "stopped-stops"],
 )
@@ -1912,7 +1899,7 @@ def test_attention_worker_idle_step_stays_one_step_ahead(
     )
     worker = object.__new__(attention_worker.AFDAttentionWorker)
     worker.device = torch.device("cpu")
-    worker.model_runner = SimpleNamespace(connector=connector)
+    worker.model_runner = SimpleNamespace(connector=connector())
 
     worker.execute_dummy_batch()
 

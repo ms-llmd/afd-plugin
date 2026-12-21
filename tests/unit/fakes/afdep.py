@@ -5,7 +5,8 @@
 The DeepEP M2N connector's afdEP-comm transport (``deepep_m2n.afdep_comm``)
 imports ``afdep`` when its module loads. The stand-in provides the names it
 imports, so transport tests run on hosts without afdEP-comm; tests that build
-the lanes substitute ``FakeConfig`` and ``FakeLanes``.
+the lanes substitute ``FakeConfig`` and ``FakeLanes``. Tests that drive the
+data path on the CPU use ``RecordingLane`` and the rendezvous ``FakeStore``.
 """
 
 from __future__ import annotations
@@ -13,7 +14,10 @@ from __future__ import annotations
 import sys
 from importlib.machinery import ModuleSpec
 from importlib.util import find_spec
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
+from typing import Any
+
+from tests.unit.fakes.vllm_config import M2N_HIDDEN_SIZE
 
 # Fields of afdep.Config at the pinned afdEP-comm. The stand-in requires the
 # required ones and rejects any other keyword, so a transport built with
@@ -61,6 +65,78 @@ class FakeLanes:
 
     def __len__(self) -> int:
         return self.num_lanes
+
+
+class RecordingLane:
+    """An afdEP-comm ``Buffer`` stand-in that logs each exchange as it is on
+    the wire: ``("D<lane>", rows, bucket, read_host_counts)`` for a dispatch
+    (receive) and ``("C<lane>",)`` for a combine (reply), into ``log``, which
+    lanes may share to record their interleaving."""
+
+    def __init__(self, index: int, log: list) -> None:
+        self.index, self._log, self._rows = index, log, 0
+
+    @property
+    def topk_idx_dtype(self) -> Any:
+        # Deferred: this fakes module must import on hosts without torch.
+        import torch
+
+        return torch.int64
+
+    def source_dispatch(
+        self, x, ids, weights, x_scale=None, *, bucket, read_host_counts
+    ):
+        import torch
+
+        assert ids.dtype == self.topk_idx_dtype and weights.dtype == torch.float32
+        self._rows = x.shape[0]
+        self._log.append((f"D{self.index}", x.shape[0], bucket, read_host_counts))
+
+    def source_collect(self):
+        import torch
+
+        self._log.append((f"C{self.index}",))
+        return torch.zeros((self._rows, M2N_HIDDEN_SIZE), dtype=torch.bfloat16)
+
+    def worker_receive(self, *, bucket, read_host_counts):
+        self._log.append((f"D{self.index}", 0, bucket, read_host_counts))
+        return SimpleNamespace(handle=SimpleNamespace(recv_shape=(0, M2N_HIDDEN_SIZE)))
+
+    def worker_reply(self, rows, receipt):
+        assert tuple(rows.shape) == receipt.recv_shape
+        self._log.append((f"C{self.index}",))
+
+
+class RecordingLanes(list):
+    """``afdep.Lanes`` of ``RecordingLane``; ``close`` logs ``("lanes_close",)``."""
+
+    def __init__(self, num_lanes: int, log: list) -> None:
+        super().__init__(RecordingLane(index, log) for index in range(num_lanes))
+        self._log = log
+
+    def close(self) -> None:
+        self._log.append(("lanes_close",))
+
+
+class FakeStore:
+    """The key/value semantics of the bootstrap rendezvous ``Store``."""
+
+    def __init__(self) -> None:
+        self.data: dict[str, bytes] = {}
+
+    def check(self, keys):
+        return all(key in self.data for key in keys)
+
+    def get(self, key):
+        return self.data[key]
+
+    def set(self, key, value):
+        self.data[key] = value.encode()
+
+    def compare_set(self, key, expected, desired):
+        if self.data.get(key, b"") == expected.encode():
+            self.data[key] = desired.encode()
+        return self.data[key]
 
 
 _FAKE_MARKER = "__afd_fake_afdep__"

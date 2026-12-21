@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""CPU-only tests for the connector-driven async afdEP FFN runner."""
+"""CPU-only tests for the FFN service in ``AsyncAfdEPConnector`` async mode:
+the connector-driven runner and the backend's agreed-stop lifecycle."""
 
 from __future__ import annotations
 
 import contextlib
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -24,8 +26,9 @@ try:
     from afd_plugin.connectors.gpu.deepep_m2n.async_connector import (  # noqa: E402
         AsyncAfdEPConnector,
     )
-    from afd_plugin.ffn_faas.platforms.gpu import (  # noqa: E402
-        async_backend as runner_module,
+    from afd_plugin.ffn_faas.platforms.gpu.async_backend import (  # noqa: E402
+        AsyncAfdEPFFNBackend,
+        GPUFFNAsyncRoutedExpertsModelRunner,
     )
     from afd_plugin.v1.worker import (  # noqa: E402
         ffn_routed_experts_model_runner as routed_module,
@@ -35,6 +38,10 @@ finally:
 
 MOE_LAYERS = (0, 1)
 LANES = (0, 1)
+
+# ---------------------------------------------------------------------------
+# Runner: GPUFFNAsyncRoutedExpertsModelRunner
+# ---------------------------------------------------------------------------
 
 
 def _runner(log: list, *, use_cuda_graph: bool, stop_step: int | None = None):
@@ -54,7 +61,7 @@ def _runner(log: list, *, use_cuda_graph: bool, stop_step: int | None = None):
     connector.send_ffn_output = lambda out, context: log.append(f"C{context.lane}")
     connector.synchronize_lanes = lambda: log.append("join")
 
-    runner = object.__new__(runner_module.GPUFFNAsyncRoutedExpertsModelRunner)
+    runner = object.__new__(GPUFFNAsyncRoutedExpertsModelRunner)
     runner.connector = connector
     runner.session = FFNExecutionSession()
     runner.device = torch.device("cpu")
@@ -137,8 +144,71 @@ def test_runner_captures_after_the_first_eager_step_and_replays(cpu_graphs):
     assert [graph.replay_count for graph in cpu_graphs] == [3]
 
 
-def test_runner_stops_serving_on_local_shutdown_before_any_stop_step(cpu_graphs):
-    """The default session ends serving on a local shutdown request."""
-    runner = _runner([], use_cuda_graph=False)
+# ---------------------------------------------------------------------------
+# Backend: AsyncAfdEPFFNBackend
+# ---------------------------------------------------------------------------
 
-    assert runner.execute_connector_driven_step(cancel_requested=lambda: True) is False
+
+def _recording_runner(events: list, *, steps_to_stop: int):
+    """A runner that reports False once the agreed stop step is done."""
+    runner = object.__new__(GPUFFNAsyncRoutedExpertsModelRunner)
+    remaining = iter([True] * steps_to_stop + [False])
+
+    def step(*, cancel_requested):
+        events.append(("step", cancel_requested()))
+        return next(remaining)
+
+    def request_stop() -> int:
+        events.append("request_stop")
+        return 9
+
+    runner.request_stop = request_stop
+    runner.execute_connector_driven_step = step
+    runner.drain = lambda: events.append("drain")
+    runner.session = SimpleNamespace(finish_receiver=lambda: events.append("finish"))
+    runner.mark_receiver_exited = lambda: events.append("exited")
+    return runner
+
+
+@pytest.mark.parametrize(
+    ("receiving", "expected"),
+    [
+        (
+            True,
+            [
+                "request_stop",
+                ("step", False),
+                "request_stop",
+                ("step", False),
+                ("step", False),
+                "drain",
+                "finish",
+                "exited",
+            ],
+        ),
+        (False, ["request_stop", ("step", False), "exited"]),
+    ],
+    ids=["serving", "before-receiver-start"],
+)
+def test_host_stop_runs_the_receiver_to_the_agreed_stop_step(receiving, expected):
+    """Purpose: a host stop should propose the stop step instead of closing a
+    control plane, steps should never end on the local request, and on exit a
+    serving receiver should keep stepping until the runner reports the stop
+    step done, drain, and only then record its exit; a receiver that never
+    started records the exit without stepping.
+
+    Why: async mode has no control plane, and every rank must issue the same
+    steps before the lanes close collectively; a rank that stops early leaves
+    the others waiting on the GPU.
+    """
+    events: list = []
+    backend = object.__new__(AsyncAfdEPFFNBackend)
+    backend.runner = _recording_runner(events, steps_to_stop=2)
+    backend._cancel_requested = threading.Event()
+    backend._receiving = receiving
+
+    backend.cancel_receive()
+    assert backend.execute_step() is True
+    backend.receiver_exited()
+
+    assert events == expected

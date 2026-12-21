@@ -221,21 +221,17 @@ def test_is_afd_active_requires_common_config_validity():
         ("CAMAsyncAFDConnector", True, True),
         ("CAMAsyncAFDConnector", False, False),
         ("CAMP2pAFDConnector", False, False),
-        ("AsyncAfdEPConnector", True, True),
-        ("AsyncAfdEPConnector", False, False),
-        ("DeepEPM2NAFDConnector", False, False),
+        # The name alone selects async mode.
+        ("AsyncAfdEPConnector", None, True),
     ],
 )
 def test_is_afd_async_dp_is_selector_not_activation_validator(
     connector, enabled, expected
 ):
-    source = {
-        "afd": {
-            "connector": connector,
-            "async": enabled,
-            "role": "decode",
-        },
-    }
+    afd = {"connector": connector, "role": "decode"}
+    if enabled is not None:
+        afd["async"] = enabled
+    source = {"afd": afd}
 
     assert is_afd_async_dp(SimpleNamespace(additional_config=source)) is expected
     with pytest.raises(ValueError, match="AFD role must be one of"):

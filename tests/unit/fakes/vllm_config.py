@@ -233,7 +233,6 @@ def m2n_vllm_config(
     host: str = "127.0.0.1",
     *,
     connector: str = "DeepEPM2NAFDConnector",
-    async_dp: bool = False,
     num_ubatches: int = 1,
 ) -> SimpleNamespace:
     """A ``vllm_config`` for one DeepEP M2N rank of ``topology``.
@@ -258,7 +257,6 @@ def m2n_vllm_config(
         additional_config={
             "afd": {
                 "connector": connector,
-                "async": async_dp,
                 "role": role,
                 "host": host,
                 "port": port,
