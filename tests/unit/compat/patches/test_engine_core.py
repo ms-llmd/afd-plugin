@@ -711,30 +711,8 @@ def test_async_afdep_attention_loop_pumps_dummy_steps_while_idle(
     core_module = _install_fake_vllm_core(monkeypatch)
     patch_module = _load_patch_module()
 
-    class Executor:
-        max_concurrent_batches = 1
+    class Executor(KVCacheExecutor):
         is_sleeping = False
-
-        def __init__(self, vllm_config):
-            self.vllm_config = vllm_config
-
-        def get_kv_cache_specs(self):
-            return []
-
-        def get_supported_kv_cache_layouts(self):
-            return ["layered"]
-
-        def set_kv_cache_layout(self, layout_name):
-            return None
-
-        def initialize_from_config(self, kv_cache_configs):
-            return None
-
-        def compile_or_warm_up_model(self):
-            return None
-
-        def shutdown(self):
-            return None
 
     engine = core_module.EngineCoreProc(
         _config(

@@ -603,8 +603,11 @@ def _with_ffn_busy_loop(
     def ffn_busy_loop(self):
         _run_ffn_busy_loop(self, core_module)
 
+    # vLLM's fault-tolerant wrapper calls the loop with ``self`` only.
     @core_module.fault_tolerant_wrapper
-    def attention_idle_pump_loop(self, idle_sleep_s: float):
+    def attention_idle_pump_loop(self):
+        idle_sleep_s = _async_afdep_idle_sleep_s(self)
+        assert idle_sleep_s is not None
         _run_attention_idle_pump_loop(self, idle_sleep_s)
 
     # Upstream source: vLLM v0.34.0 (62d4bc3c7e33b1b6c906e233e6af2d3506c482ca),
@@ -627,9 +630,8 @@ def _with_ffn_busy_loop(
             return ffn_busy_loop(self)
         # ### PATCH END: AFD FFN connector busy loop
         # ### PATCH START: AFD async afdEP Attention idle pump
-        idle_sleep_s = _async_afdep_idle_sleep_s(self)
-        if idle_sleep_s is not None:
-            return attention_idle_pump_loop(self, idle_sleep_s)
+        if _async_afdep_idle_sleep_s(self) is not None:
+            return attention_idle_pump_loop(self)
         # ### PATCH END: AFD async afdEP Attention idle pump
         return native_busy_loop(self)
 
