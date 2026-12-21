@@ -63,7 +63,11 @@ ATTENTION_ROUTING_MODEL_ARCHITECTURES: Final[tuple[str, ...]] = (
     "DeepseekV4ForCausalLM",
 )
 # Models validated with AsyncAfdEPConnector in async mode.
-ASYNC_AFDEP_MODEL_ARCHITECTURES: Final[tuple[str, ...]] = ("Qwen3MoeForCausalLM",)
+# Attention and the FFN service name the model differently.
+ASYNC_AFDEP_MODEL_ARCHITECTURES: Final[tuple[str, ...]] = (
+    "Qwen3MoeForCausalLM",
+    "Qwen3MoeRoutedExperts",
+)
 # Routing models whose MoE block has no sequence-parallel split under AFD (AFD
 # pins DeepSeek-V4's off; Gemma 4's has none), so every Attention TP rank would
 # send all the tokens: Attention must run TP1. Values name the model in errors.

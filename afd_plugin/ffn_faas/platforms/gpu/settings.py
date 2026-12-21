@@ -17,6 +17,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
+from afd_plugin.config import DEEPEP_M2N_CONNECTOR
 from afd_plugin.ffn_faas.platforms.launch import validate_ffn_rank_settings
 
 SINGLE_LANE = 1
@@ -36,6 +37,8 @@ class GPUFFNConfig:
     local_rank: int = 0
     graph: bool = False
     dbo: bool = False
+    # ``DeepEPM2NAFDConnector`` or ``AsyncAfdEPConnector``.
+    connector: str = DEEPEP_M2N_CONNECTOR
     connector_extra_config: Mapping[str, Any] = field(
         default_factory=lambda: MappingProxyType({})
     )

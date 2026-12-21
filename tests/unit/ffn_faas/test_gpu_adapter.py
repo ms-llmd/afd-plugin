@@ -108,6 +108,20 @@ def test_valid_launch_preserves_the_model_path_and_describes_the_rank(
     assert args.skip_tokenizer_init and args.enable_ep_weight_filter
 
 
+def test_async_afdep_launch_is_accepted(launch_env, configure):
+    """Purpose: the service should accept ``AsyncAfdEPConnector`` in async
+    mode and hand the connector name to the backend settings.
+
+    Why: async mode runs its FFN only on this service.
+    """
+    launch, _ = configure(
+        *GRAPH, "--enable-dbo", afd={"connector": "AsyncAfdEPConnector", "async": True}
+    )
+
+    assert launch.initial_status["num_lanes"] == 2
+    assert launch.backend_factory.args[0].connector == "AsyncAfdEPConnector"
+
+
 def test_eager_launch_runs_one_lane(launch_env, configure):
     launch, _ = configure("--enforce-eager")
 

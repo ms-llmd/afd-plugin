@@ -228,3 +228,36 @@ def test_ffn_service_launch_errors(
     assert result.returncode == 1
     assert error in result.stderr
     assert not result.stdout
+
+
+ASYNC_RECIPE = (
+    RECIPES
+    / "AsyncAfdEPConnector"
+    / "qwen3_30b_a3b"
+    / STAGE
+    / "2a2f_graph_dbo_dp2tp1_async.sh"
+)
+
+
+def test_async_recipe_runs_the_ffn_on_the_service_in_async_mode() -> None:
+    """Purpose: the async afdEP recipe should start the FFN on the FFN service
+    and put ``"async": true`` in both roles' AFD config.
+
+    Why: async mode runs its connector-driven FFN loop only on the service.
+    """
+    pod = commands(ASYNC_RECIPE)
+    ffn, attention = pod["ffn.log"], pod["attn.log"]
+
+    assert SERVICE in ffn
+    for command in (ffn, attention):
+        assert '"connector": "AsyncAfdEPConnector", "async": true' in command
+
+
+def test_async_recipe_rejects_the_vllm_serve_ffn() -> None:
+    """Purpose: ``ASYNC=1`` with ``FFN_LAUNCH=worker`` should fail before
+    starting anything."""
+    result = run(ASYNC_RECIPE, FFN_LAUNCH="worker")
+
+    assert result.returncode == 1
+    assert "ASYNC=1 runs the FFN on the FFN service only" in result.stderr
+    assert not result.stdout

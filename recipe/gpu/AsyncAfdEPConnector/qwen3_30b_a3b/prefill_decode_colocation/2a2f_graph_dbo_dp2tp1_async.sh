@@ -7,6 +7,7 @@
 # FULL_DECODE_ONLY CUDA graphs and DBO. Attention ranks schedule on their own
 # (no DP coordination); every dispatch uses the max-num-batched-tokens bucket.
 # ASYNC=0 runs the same connector as synchronous DeepEP M2N (A/B switch).
+# The FFN runs on the standalone FFN service (async mode supports no other launch).
 # Graceful stop (agreed stop step, collective close) needs time from vLLM:
 #   VLLM_ARGS="--shutdown-timeout 60" VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS=30
 # Without it vLLM force-kills the processes on SIGTERM.

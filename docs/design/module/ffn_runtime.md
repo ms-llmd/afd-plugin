@@ -446,7 +446,10 @@ shared by `AFDFFNWorker` and the standalone GPU FFN backend. It returns
 plane without a stop request, and every other failure, raises.
 `GPUFFNAsyncRoutedExpertsModelRunner` (`AsyncAfdEPConnector` with
 `async: true`) overrides it with the same signature but no control plane: it
-runs one whole step and returns `False` once the agreed stop step is done.
+runs one whole step and returns `False` once the agreed stop step is done. It
+runs only on the standalone GPU FFN backend (`AFDFFNWorker` rejects async
+mode): a host stop proposes the stop step, and the receiver keeps stepping up
+to it before `drain()` and the session's `finish_receiver()`.
 
 ### Connector-driven loop
 
