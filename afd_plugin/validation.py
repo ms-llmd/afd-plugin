@@ -161,7 +161,7 @@ def validate_async_cam_attention_graph(vllm_config: VllmConfig) -> None:
 
 
 def _validate_async_afdep(vllm_config: VllmConfig, afd_config: AFDConfig) -> None:
-    """Deployment limits of ``AsyncAfdEPConnector`` with ``async: true``.
+    """Deployment limits of ``AsyncAfdEPConnector`` (async mode only).
 
     The FFN finds a step's boundary by counting MoE layers on both DBO lanes,
     so every rank runs two lanes and the same MoE layer sequence each step
@@ -251,7 +251,7 @@ def validate_gpu_model_runner_v2_config(
                     f"AFD {model} with {afd_config.connector} requires "
                     "tensor_parallel_size=1"
                 )
-    if afd_config.connector == ASYNC_AFDEP_CONNECTOR and afd_config.async_dp:
+    if afd_config.connector == ASYNC_AFDEP_CONNECTOR:
         _validate_async_afdep(vllm_config, afd_config)
     validate_no_pp_or_cp(vllm_config)
     validate_afd_world_size(vllm_config, afd_config)

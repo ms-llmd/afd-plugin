@@ -156,6 +156,18 @@ def test_async_dp_is_accepted_only_for_async_connectors(connector, accepted):
             parse_afd_config(raw)
 
 
+@pytest.mark.parametrize("afd", [{}, {"async": False}])
+def test_async_afdep_connector_requires_async_mode(afd):
+    """``AsyncAfdEPConnector`` parses only with ``async: true``.
+
+    Why: it is async-only; synchronous afdEP M2N is ``DeepEPM2NAFDConnector``.
+    """
+    raw = {"afd": {"connector": "AsyncAfdEPConnector", "role": "ffn", **afd}}
+
+    with pytest.raises(ValueError, match="requires afd.async: true"):
+        parse_afd_config(raw)
+
+
 def test_original_common_afd_field_aliases_are_supported():
     raw = {
         "afd_role": "ffn",

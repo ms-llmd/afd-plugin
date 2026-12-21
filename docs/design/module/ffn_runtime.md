@@ -442,8 +442,8 @@ On CUDA, one iteration is `GPUFFNModelRunner.execute_connector_driven_step()`,
 shared by `AFDFFNWorker` and the standalone GPU FFN backend. It returns
 `False` only for a receive cancelled by a requested stop; a closed control
 plane without a stop request, and every other failure, raises.
-`AsyncAfdEPConnector` with `async: true` runs only on the standalone GPU FFN
-service (`AFDFFNWorker` rejects it). `ffn_faas/platforms/gpu/async_backend.py`
+`AsyncAfdEPConnector` (async-only: config validation requires `async: true`)
+runs only on the standalone GPU FFN service (`AFDFFNWorker` rejects it). `ffn_faas/platforms/gpu/async_backend.py`
 holds both halves: `GPUFFNAsyncRoutedExpertsModelRunner` overrides that step
 with the same signature but no control plane (one whole step; `False` once the
 agreed stop step is done), and `AsyncAfdEPFFNBackend` subclasses the GPU

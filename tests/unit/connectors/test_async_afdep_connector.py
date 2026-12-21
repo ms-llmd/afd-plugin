@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""CPU-only tests for ``AsyncAfdEPConnector``: sync alias, async step model,
-lane-1 filler order and the agreed stop step."""
+"""CPU-only tests for ``AsyncAfdEPConnector``: async-only selection, the async
+step model, lane-1 filler order and the agreed stop step."""
 
 from __future__ import annotations
 
@@ -175,32 +175,20 @@ def _attention_layer(connector, tokens: int) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Selection: async false is the sync connector
+# Selection: the connector is async-only
 # ---------------------------------------------------------------------------
 
 
-def test_sync_mode_is_the_m2n_connector(cpu_cuda):
-    """``async: false`` keeps the control plane, the bucket ladder and the
-    same precompile exchanges as ``DeepEPM2NAFDConnector``.
+@pytest.mark.parametrize("role", ["attention", "ffn"])
+def test_sync_mode_is_rejected(role):
+    """``AsyncAfdEPConnector`` without ``async: true`` fails before any lane
+    or control group exists, naming the synchronous connector.
 
-    Why: the class is an A/B switch; the sync path must not change.
+    Why: synchronous afdEP M2N is ``DeepEPM2NAFDConnector``; a second name for
+    it would also bypass the async-only FFN-service launch.
     """
-    observed = {}
-    for name in ("DeepEPM2NAFDConnector", "AsyncAfdEPConnector"):
-        connector = _connector("attention", connector=name, async_dp=False)
-        log: list = []
-        connector.device = torch.device("cpu")
-        connector.lanes = _Lanes([_Lane(i, log) for i in range(DBO_LANES)], log)
-        connector._precompile_dispatch_kernels()
-        observed[name] = (
-            connector.control_plane is not None,
-            connector.connector_driven,
-            connector.bucket_ladder,
-            log,
-        )
-
-    assert observed["AsyncAfdEPConnector"] == observed["DeepEPM2NAFDConnector"]
-    assert observed["AsyncAfdEPConnector"][:2] == (True, False)
+    with pytest.raises(ValueError, match="use DeepEPM2NAFDConnector"):
+        _connector(role, async_dp=False)
 
 
 @pytest.mark.parametrize("role", ["attention", "ffn"])

@@ -1,11 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""afdEP M2N connector with an optional async mode (``afd.async``).
+"""afdEP M2N connector in async mode: it requires ``afd.async: true``.
 
-``async: false`` behaves exactly like ``DeepEPM2NAFDConnector``.
-
-``async: true`` drops the per-step Attention -> FFN control plane and every
-host-level coordination between Attention DP ranks:
+Synchronous afdEP M2N is ``DeepEPM2NAFDConnector``. This subclass drops the
+per-step Attention -> FFN control plane and every host-level coordination
+between Attention DP ranks:
 
 - One fixed bucket M (the capacity) on every rank, lane and step, so no rank
   needs another rank's token count. There is no bucket ladder.
@@ -51,7 +50,11 @@ from torch.distributed import Store
 from vllm.logger import init_logger
 from vllm.v1.worker.ubatching import dbo_enabled
 
-from afd_plugin.config import ASYNC_AFDEP_IDLE_SLEEP_US_KEY, AFDConfig
+from afd_plugin.config import (
+    ASYNC_AFDEP_IDLE_SLEEP_US_KEY,
+    ASYNC_AFDEP_REQUIRES_ASYNC,
+    AFDConfig,
+)
 from afd_plugin.connectors.base import AFDConnectorStoppedError
 from afd_plugin.connectors.gpu.deepep_m2n.connector import (
     MAX_LANES,
@@ -104,7 +107,7 @@ class AsyncAfdEPConfig(DeepEPM2NConfig):
 
 
 class AsyncAfdEPConnector(DeepEPM2NAFDConnector):
-    """afdEP M2N; with ``afd.async`` the data plane drives every step.
+    """afdEP M2N in async mode: the data plane drives every step.
 
     See the module docstring for the async step model and its shutdown.
     """
@@ -123,8 +126,8 @@ class AsyncAfdEPConnector(DeepEPM2NAFDConnector):
         afd_config: AFDConfig,
         role_rank: int,
     ) -> None:
-        # Read by the hooks the parent constructor calls.
-        self._async = bool(afd_config.async_dp)
+        if not afd_config.async_dp:
+            raise ValueError(ASYNC_AFDEP_REQUIRES_ASYNC)
         super().__init__(rank, local_rank, vllm_config, afd_config, role_rank)
         self._stop_step: int | None = None
         self._watcher: threading.Thread | None = None
@@ -137,8 +140,6 @@ class AsyncAfdEPConnector(DeepEPM2NAFDConnector):
             int,
             tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None],
         ] = {}
-        if not self._async:
-            return
         if self.num_lanes != MAX_LANES:
             raise ValueError(
                 f"AsyncAfdEPConnector async mode needs {MAX_LANES} lanes (DBO on "
@@ -163,31 +164,27 @@ class AsyncAfdEPConnector(DeepEPM2NAFDConnector):
 
     @property
     def async_mode(self) -> bool:
-        return self._async
+        return True
 
     @property
     def connector_driven(self) -> bool:
-        return self._async
+        return True
 
     def _make_control_plane(self) -> DeepEPM2NAFDControlPlane | None:
-        return None if self._async else super()._make_control_plane()
+        return None
 
     def _needs_control_group(self) -> bool:
-        return not self._async and super()._needs_control_group()
+        return False
 
     def _resolve_bucket_ladder(self) -> tuple[int, ...]:
         # Every step uses the capacity: the "above the ladder" rule.
-        return () if self._async else super()._resolve_bucket_ladder()
+        return ()
 
     def _precompile_buckets(self) -> tuple[tuple[int, bool], ...]:
-        if not self._async:
-            return super()._precompile_buckets()
         assert self.capacity_tokens_per_rank is not None
         return ((self.capacity_tokens_per_rank, False),)
 
     def _initial_stage_plans(self) -> dict[int, StagePlan]:
-        if not self._async:
-            return super()._initial_stage_plans()
         assert self.capacity_tokens_per_rank is not None
         # Only bucket and do_cpu_sync are read from a plan.
         return {
@@ -210,7 +207,7 @@ class AsyncAfdEPConnector(DeepEPM2NAFDConnector):
         moe_layer_indices: Sequence[int] | None = None,
         experts_spec: ExpertsSpec | None = None,
     ) -> None:
-        if self._async and moe_layer_indices is None:
+        if moe_layer_indices is None:
             raise ValueError(
                 "AsyncAfdEPConnector async mode needs moe_layer_indices: steps "
                 "are counted in MoE layers"
@@ -219,7 +216,7 @@ class AsyncAfdEPConnector(DeepEPM2NAFDConnector):
         super().init_afd_connector(
             moe_layer_indices=moe_layer_indices, experts_spec=experts_spec
         )
-        if not self._async or was_initialized:
+        if was_initialized:
             return
         assert moe_layer_indices is not None and self.lanes is not None
         self._num_moe_layers = len(moe_layer_indices)
@@ -240,9 +237,9 @@ class AsyncAfdEPConnector(DeepEPM2NAFDConnector):
         self._watcher.start()
 
     def close(self) -> None:
-        """Async mode: run to the agreed stop step, meet every rank, then close
-        the lanes collectively; on any failure release host references only."""
-        if self._async and self.is_initialized and not self._run_to_stop_step():
+        """Run to the agreed stop step, meet every rank, then close the lanes
+        collectively; on any failure release host references only."""
+        if self.is_initialized and not self._run_to_stop_step():
             logger.error(
                 "AsyncAfdEP world rank %d skips the collective lane close; "
                 "GPU memory is released when the process exits",
@@ -286,8 +283,6 @@ class AsyncAfdEPConnector(DeepEPM2NAFDConnector):
         self._ffn_steps_done += 1
 
     def attention_step(self) -> AbstractContextManager[None]:
-        if not self._async:
-            return super().attention_step()
         return self._stop_gate()
 
     # ==============================
@@ -301,7 +296,7 @@ class AsyncAfdEPConnector(DeepEPM2NAFDConnector):
         topk_weights: torch.Tensor,
         stage_idx: int,
     ) -> None:
-        if self._async and stage_idx == 0:
+        if stage_idx == 0:
             self._count_step_dispatch()
         super().dispatch_attention(hidden_states, topk_ids, topk_weights, stage_idx)
         if self._fills_lane(stage_idx):
@@ -315,7 +310,7 @@ class AsyncAfdEPConnector(DeepEPM2NAFDConnector):
     def _fills_lane(self, stage_idx: int) -> bool:
         """An unsplit forward (outside any DBO micro-batch thread) runs only
         stage 0; the FFN expects both lanes every layer."""
-        return self._async and stage_idx == 0 and not dbo_enabled()
+        return stage_idx == 0 and not dbo_enabled()
 
     def _count_step_dispatch(self) -> None:
         assert self._dispatch_count is not None

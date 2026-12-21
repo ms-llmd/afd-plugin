@@ -6,7 +6,8 @@
 # TP1 replaying one whole-step CUDA graph, Attention DP2 x TP1 with
 # FULL_DECODE_ONLY CUDA graphs and DBO. Attention ranks schedule on their own
 # (no DP coordination); every dispatch uses the max-num-batched-tokens bucket.
-# ASYNC=0 runs the same connector as synchronous DeepEP M2N (A/B switch).
+# The connector is async-only; the synchronous baseline is
+# DeepEPM2NAFDConnector/qwen3_30b_a3b/prefill_decode_colocation/2a2f_graph_dbo_dp2tp1.sh.
 # The FFN runs on the standalone FFN service (async mode supports no other launch).
 # Graceful stop (agreed stop step, collective close) needs time from vLLM:
 #   VLLM_ARGS="--shutdown-timeout 60" VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS=30
@@ -15,7 +16,7 @@
 # shellcheck disable=SC1090,SC2034  # the sourced launcher reads these variables
 
 AFD_CONNECTOR=${AFD_CONNECTOR:-AsyncAfdEPConnector}
-ASYNC=${ASYNC:-1}
+ASYNC=1
 LAYOUT=${LAYOUT:-2A2F}
 MODEL_PATH=${MODEL_PATH:-/path/model_weights/Qwen3-30B-A3B}
 ATTN_TP=${ATTN_TP:-1} FFN_TP=${FFN_TP:-1}

@@ -37,10 +37,8 @@ class GPUFFNConfig:
     local_rank: int = 0
     graph: bool = False
     dbo: bool = False
-    # ``DeepEPM2NAFDConnector`` or ``AsyncAfdEPConnector``.
+    # ``DeepEPM2NAFDConnector`` or ``AsyncAfdEPConnector`` (async mode).
     connector: str = DEEPEP_M2N_CONNECTOR
-    # ``additional_config["afd"]["async"]``.
-    async_dp: bool = False
     connector_extra_config: Mapping[str, Any] = field(
         default_factory=lambda: MappingProxyType({})
     )
@@ -49,7 +47,7 @@ class GPUFFNConfig:
     @property
     def async_afdep(self) -> bool:
         """Whether this rank serves ``AsyncAfdEPConnector`` in async mode."""
-        return self.async_dp and self.connector == ASYNC_AFDEP_CONNECTOR
+        return self.connector == ASYNC_AFDEP_CONNECTOR
 
     def __post_init__(self) -> None:
         """Reject launches no Attention peer could pair with, on the CPU.

@@ -92,7 +92,7 @@ Every setting is an environment variable; the defaults reproduce the recipe.
 | `FFN_LAUNCH` | `faas` for `DeepEPM2NAFDConnector` and `AsyncAfdEPConnector`, else `worker`; the FP8 recipes set `worker` | How the FFN starts: `faas` on the standalone FFN service, `worker` as `vllm serve`; see [FFN launch](#ffn-launch). |
 | `VLLM_ARGS` | empty | Extra engine flags for both roles. |
 | `ATTN_ARGS` / `FFN_ARGS` | empty | Extra flags for one role; under `faas`, `FFN_ARGS` also takes the service's own flags. |
-| `ASYNC` | recipe, else `0` | `1` adds `"async": true` to the `afd` block of both roles (`AsyncAfdEPConnector` async mode, FFN service only). |
+| `ASYNC` | recipe, else `0` | `1` adds `"async": true` to the `afd` block of both roles (`AsyncAfdEPConnector` requires it; FFN service only). |
 | `M2N_EXTRA_CONFIG` | empty | Extra `connector_extra_config` members, for example `'"expert_num_sms": 130'`. |
 | `DECODE_BENCH` | empty | `kv_connector_extra_config` JSON of the decode-only benchmark connector on Attention (`{}` is enough); see [`tools/benchmarks`](../../../tools/benchmarks/). |
 | `AFD_REPO` | current directory | Repository root that holds `tools/benchmarks` (with `DECODE_BENCH`). |

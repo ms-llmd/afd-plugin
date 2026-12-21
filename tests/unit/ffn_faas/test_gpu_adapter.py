@@ -108,24 +108,22 @@ def test_valid_launch_preserves_the_model_path_and_describes_the_rank(
     assert args.skip_tokenizer_init and args.enable_ep_weight_filter
 
 
-@pytest.mark.parametrize("async_dp", [True, False])
-def test_async_afdep_launch_is_accepted(launch_env, configure, async_dp):
-    """Purpose: the service should accept ``AsyncAfdEPConnector`` and select
-    the async backend only when the launch sets ``async: true``.
+def test_async_afdep_launch_selects_the_async_backend(launch_env, configure):
+    """Purpose: the service should accept ``AsyncAfdEPConnector`` (async mode)
+    and select the async backend for it.
 
-    Why: async mode runs its FFN only on this service; with ``async: false``
-    the connector is the synchronous M2N connector and keeps its backend.
+    Why: async mode runs its FFN only on this service.
     """
     launch, _ = configure(
         *GRAPH,
         "--enable-dbo",
-        afd={"connector": "AsyncAfdEPConnector", "async": async_dp},
+        afd={"connector": "AsyncAfdEPConnector", "async": True},
     )
 
     settings = launch.backend_factory.args[0]
     assert launch.initial_status["num_lanes"] == 2
     assert settings.connector == "AsyncAfdEPConnector"
-    assert settings.async_afdep is async_dp
+    assert settings.async_afdep
 
 
 def test_eager_launch_runs_one_lane(launch_env, configure):

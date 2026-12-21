@@ -122,7 +122,6 @@ class GPUDeepEPM2NAdapter:
             graph=uses_cuda_graphs(args),
             dbo=bool(args.enable_dbo),
             connector=afd.connector,
-            async_dp=afd.async_dp,
             connector_extra_config=MappingProxyType(dict(afd.connector_extra_config)),
             shutdown_timeout=args.receiver_shutdown_timeout,
         )

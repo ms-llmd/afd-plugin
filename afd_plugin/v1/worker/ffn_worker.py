@@ -110,10 +110,10 @@ class AFDFFNWorker(Worker):
     def _make_model_runner(self) -> GPUModelRunner:
         """Construct the connector-driven runner via the native factory hook."""
         afd_config = parse_afd_config(self.vllm_config, expected_role="ffn")
-        if afd_config.async_dp and afd_config.connector == ASYNC_AFDEP_CONNECTOR:
+        if afd_config.connector == ASYNC_AFDEP_CONNECTOR:
             raise RuntimeError(
-                f"{ASYNC_AFDEP_CONNECTOR} async mode runs the FFN only on the "
-                "standalone FFN service (python -m afd_plugin.ffn_faas serve)"
+                f"{ASYNC_AFDEP_CONNECTOR} runs the FFN only on the standalone "
+                "FFN service (python -m afd_plugin.ffn_faas serve)"
             )
         if _uses_routed_experts_connector(afd_config):
             from afd_plugin.v1.worker.ffn_routed_experts_model_runner import (
