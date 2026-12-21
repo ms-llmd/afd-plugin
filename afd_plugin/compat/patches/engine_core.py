@@ -500,7 +500,6 @@ def _async_afdep_idle_sleep_s(self) -> float | None:
     if (
         config is None
         or config.role != "attention"
-        or not config.async_dp
         or config.connector != ASYNC_AFDEP_CONNECTOR
     ):
         return None

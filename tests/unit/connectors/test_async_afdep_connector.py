@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""CPU-only tests for ``AsyncAfdEPConnector``: async-only selection, the async
-step model, lane-1 filler order and the agreed stop step."""
+"""CPU-only tests for ``AsyncAfdEPConnector``: the async step model, lane-1
+filler order and the agreed stop step."""
 
 from __future__ import annotations
 
@@ -172,23 +172,6 @@ def _attention_layer(connector, tokens: int) -> None:
     topk = torch.zeros((tokens, 8), dtype=torch.int64)
     connector.dispatch_attention(hidden, topk, topk.float(), 0)
     connector.combine_attention(torch.empty_like(hidden), 0)
-
-
-# ---------------------------------------------------------------------------
-# Selection: the connector is async-only
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("role", ["attention", "ffn"])
-def test_sync_mode_is_rejected(role):
-    """``AsyncAfdEPConnector`` without ``async: true`` fails before any lane
-    or control group exists, naming the synchronous connector.
-
-    Why: synchronous afdEP M2N is ``DeepEPM2NAFDConnector``; a second name for
-    it would also bypass the async-only FFN-service launch.
-    """
-    with pytest.raises(ValueError, match="use DeepEPM2NAFDConnector"):
-        _connector(role, async_dp=False)
 
 
 @pytest.mark.parametrize("role", ["attention", "ffn"])

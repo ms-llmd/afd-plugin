@@ -896,8 +896,8 @@ def test_ffn_worker_loop_logs_unexpected_thread_errors(caplog):
 
 
 def test_ffn_worker_rejects_async_afdep_mode():
-    """Purpose: a vLLM-worker FFN should refuse ``AsyncAfdEPConnector`` in
-    async mode before building a runner.
+    """Purpose: a vLLM-worker FFN should refuse ``AsyncAfdEPConnector``
+    before building a runner.
 
     Why: async mode runs its FFN only on the standalone FFN service.
     """
@@ -907,7 +907,6 @@ def test_ffn_worker_rejects_async_afdep_mode():
             "afd": {
                 "connector": "AsyncAfdEPConnector",
                 "role": "ffn",
-                "async": True,
             }
         }
     )

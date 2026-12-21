@@ -16,7 +16,6 @@
 # shellcheck disable=SC1090,SC2034  # the sourced launcher reads these variables
 
 AFD_CONNECTOR=${AFD_CONNECTOR:-AsyncAfdEPConnector}
-ASYNC=1
 LAYOUT=${LAYOUT:-2A2F}
 MODEL_PATH=${MODEL_PATH:-/path/model_weights/Qwen3-30B-A3B}
 ATTN_TP=${ATTN_TP:-1} FFN_TP=${FFN_TP:-1}

@@ -22,13 +22,9 @@ AFD_ASYNC_CONNECTOR: Final[str] = "CAMAsyncAFDConnector"
 MEGA_CONNECTOR: Final[str] = "CAMAsyncMegaAFDConnector"
 CAMP2P_CONNECTOR: Final[str] = "CAMP2pAFDConnector"
 DEEPEP_M2N_CONNECTOR: Final[str] = "DeepEPM2NAFDConnector"
-# afdEP M2N in async mode; it requires ``async: true`` (synchronous afdEP M2N
-# is DEEPEP_M2N_CONNECTOR).
+# afdEP M2N in async mode. The name selects async mode (``async_dp`` defaults
+# to true for it); synchronous afdEP M2N is DEEPEP_M2N_CONNECTOR.
 ASYNC_AFDEP_CONNECTOR: Final[str] = "AsyncAfdEPConnector"
-ASYNC_AFDEP_REQUIRES_ASYNC: Final[str] = (
-    f"{ASYNC_AFDEP_CONNECTOR} requires afd.async: true; use "
-    f"{DEEPEP_M2N_CONNECTOR} for synchronous afdEP M2N"
-)
 DEEPEP_M2N_CONNECTORS: Final[tuple[str, ...]] = (
     DEEPEP_M2N_CONNECTOR,
     ASYNC_AFDEP_CONNECTOR,
@@ -174,6 +170,9 @@ def _normalize_mapping(
             normalized["async_dp"],
             field_name="async",
         )
+    elif normalized.get("connector") == ASYNC_AFDEP_CONNECTOR:
+        # The connector is async-only: its name selects async mode.
+        normalized["async_dp"] = True
 
     for field_name in (
         "port",
@@ -358,7 +357,10 @@ def validate_afd_config(
             f"AFD async mode requires connector in {AFD_ASYNC_CONNECTORS!r}",
         )
     if config.connector == ASYNC_AFDEP_CONNECTOR and not config.async_dp:
-        raise ValueError(ASYNC_AFDEP_REQUIRES_ASYNC)
+        raise ValueError(
+            f"{ASYNC_AFDEP_CONNECTOR} is async-only; drop afd.async: false, or "
+            f"use {DEEPEP_M2N_CONNECTOR} for synchronous afdEP M2N",
+        )
     if config.connector == "P2pNcclAFDConnector":
         from afd_plugin.distributed import validate_p2p_topology
 
@@ -382,7 +384,6 @@ __all__ = [
     "AFD_ASYNC_CONNECTOR",
     "AFD_ASYNC_CONNECTORS",
     "ASYNC_AFDEP_CONNECTOR",
-    "ASYNC_AFDEP_REQUIRES_ASYNC",
     "ASYNC_AFDEP_IDLE_SLEEP_US_KEY",
     "afd_config_from_mapping",
     "AFD_ADDITIONAL_CONFIG_KEY",

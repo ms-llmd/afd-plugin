@@ -117,7 +117,7 @@ def test_async_afdep_launch_selects_the_async_backend(launch_env, configure):
     launch, _ = configure(
         *GRAPH,
         "--enable-dbo",
-        afd={"connector": "AsyncAfdEPConnector", "async": True},
+        afd={"connector": "AsyncAfdEPConnector"},
     )
 
     settings = launch.backend_factory.args[0]

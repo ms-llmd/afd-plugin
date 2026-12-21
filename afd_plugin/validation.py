@@ -161,7 +161,7 @@ def validate_async_cam_attention_graph(vllm_config: VllmConfig) -> None:
 
 
 def _validate_async_afdep(vllm_config: VllmConfig, afd_config: AFDConfig) -> None:
-    """Deployment limits of ``AsyncAfdEPConnector`` (async mode only).
+    """Deployment limits of ``AsyncAfdEPConnector`` (async-only).
 
     The FFN finds a step's boundary by counting MoE layers on both DBO lanes,
     so every rank runs two lanes and the same MoE layer sequence each step

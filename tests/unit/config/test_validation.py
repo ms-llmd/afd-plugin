@@ -560,10 +560,9 @@ _GPU_GRAPH = {
 }
 
 
-# AsyncAfdEPConnector in async mode on its validated model.
+# AsyncAfdEPConnector (async-only by name) on its validated model.
 _ASYNC_AFDEP = {
     "afd.connector": "AsyncAfdEPConnector",
-    "afd.async": True,
     "afd.compute_gate_on_attention": True,
     "hf.architectures": ["Qwen3MoeForCausalLM"],
 }

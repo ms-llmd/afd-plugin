@@ -6,7 +6,7 @@ Async mode runs the FFN only here, on the standalone FFN service, never as a
 ``vllm serve`` FFN Worker. ``GPUFFNAsyncRoutedExpertsModelRunner`` drives the
 steps without a control plane, and ``AsyncAfdEPFFNBackend`` adapts the
 service lifecycle to its agreed stop step. ``create_backend`` selects this
-backend when the launch sets ``AsyncAfdEPConnector`` with ``async: true``.
+backend when the launch sets ``AsyncAfdEPConnector``.
 """
 
 from __future__ import annotations

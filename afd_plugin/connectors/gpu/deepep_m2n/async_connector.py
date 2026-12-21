@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""afdEP M2N connector in async mode: it requires ``afd.async: true``.
+"""afdEP M2N connector in async mode; the connector name selects it.
 
 Synchronous afdEP M2N is ``DeepEPM2NAFDConnector``. This subclass drops the
 per-step Attention -> FFN control plane and every host-level coordination
@@ -50,11 +50,7 @@ from torch.distributed import Store
 from vllm.logger import init_logger
 from vllm.v1.worker.ubatching import dbo_enabled
 
-from afd_plugin.config import (
-    ASYNC_AFDEP_IDLE_SLEEP_US_KEY,
-    ASYNC_AFDEP_REQUIRES_ASYNC,
-    AFDConfig,
-)
+from afd_plugin.config import ASYNC_AFDEP_IDLE_SLEEP_US_KEY, AFDConfig
 from afd_plugin.connectors.base import AFDConnectorStoppedError
 from afd_plugin.connectors.gpu.deepep_m2n.connector import (
     MAX_LANES,
@@ -126,8 +122,6 @@ class AsyncAfdEPConnector(DeepEPM2NAFDConnector):
         afd_config: AFDConfig,
         role_rank: int,
     ) -> None:
-        if not afd_config.async_dp:
-            raise ValueError(ASYNC_AFDEP_REQUIRES_ASYNC)
         super().__init__(rank, local_rank, vllm_config, afd_config, role_rank)
         self._stop_step: int | None = None
         self._watcher: threading.Thread | None = None

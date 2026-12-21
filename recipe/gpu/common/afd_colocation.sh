@@ -19,7 +19,7 @@
 #   FFN_LAUNCH                          optional; worker where the service
 #                                       cannot run the recipe (FP8)
 # Run settings (environment): POD, ATTN_TP, FFN_TP, FFN_LAUNCH, VLLM_ARGS,
-#   ATTN_ARGS, FFN_ARGS, ASYNC, M2N_EXTRA_CONFIG, DECODE_BENCH, AFD_REPO, HEAD_HOST,
+#   ATTN_ARGS, FFN_ARGS, M2N_EXTRA_CONFIG, DECODE_BENCH, AFD_REPO, HEAD_HOST,
 #   ATTN_HEAD_HOST, FFN_HEAD_HOST, SERVE_HOST, FFN_STATUS_HOST, AFD_DRY_RUN.
 
 ATTN_PORT=18000 FFN_PORT=18001 AFD_PORT=6239 ATTN_DP_RPC_PORT=13345 FFN_DP_RPC_PORT=13355
@@ -56,7 +56,7 @@ role_dp() {
 
 afd_json() {  # The AFD rendezvous runs on the pod that holds FFN rank 0.
     cat <<JSON
-{"afd": {"role": "$1", "connector": "${AFD_CONNECTOR}"${ASYNC_FIELD},
+{"afd": {"role": "$1", "connector": "${AFD_CONNECTOR}",
  "host": "${FFN_HEAD_HOST:-${HEAD_HOST:-vllm-ffn-p2p-service}}", "port": ${AFD_PORT},
  "num_attention_ranks": ${NUM_ATTN}, "num_ffn_ranks": ${NUM_FFN},
  "compute_gate_on_attention": ${GATE_ON_ATTENTION}, "afd_process_group_timeout_s": 3600${CONNECTOR_CONFIG}}}
@@ -106,8 +106,6 @@ afd_colocation_commands() {
     esac
 
     GATE_ON_ATTENTION=true
-    ASYNC_FIELD=
-    [[ ${ASYNC:-0} == 1 ]] && ASYNC_FIELD=', "async": true'
     CONNECTOR_CONFIG=${CONNECTOR_CONFIG:-}${M2N_EXTRA_CONFIG:+${CONNECTOR_CONFIG:+, }$M2N_EXTRA_CONFIG}
     # P2P routes on the FFN and takes no connector_extra_config.
     [[ $AFD_CONNECTOR == P2pNcclAFDConnector ]] && GATE_ON_ATTENTION=false CONNECTOR_CONFIG=
@@ -115,13 +113,13 @@ afd_colocation_commands() {
 
     # The FFN service runs DeepEPM2NAFDConnector and AsyncAfdEPConnector at FFN
     # TP 1, so that is their default; any other connector keeps `vllm serve`.
-    # AsyncAfdEPConnector's async mode runs only on the service.
+    # AsyncAfdEPConnector runs only on the service.
     local default_launch=worker
     [[ $AFD_CONNECTOR == DeepEPM2NAFDConnector || $AFD_CONNECTOR == AsyncAfdEPConnector ]] && default_launch=faas
     FFN_LAUNCH=${FFN_LAUNCH:-$default_launch}
     case $FFN_LAUNCH in
-        worker) if [[ -n $ASYNC_FIELD ]]; then
-                    echo "ASYNC=1 runs the FFN on the FFN service only; unset FFN_LAUNCH=worker" >&2
+        worker) if [[ $AFD_CONNECTOR == AsyncAfdEPConnector ]]; then
+                    echo "AsyncAfdEPConnector runs the FFN on the FFN service only; unset FFN_LAUNCH=worker" >&2
                     exit 1
                 fi ;;
         faas) if [[ $AFD_CONNECTOR != DeepEPM2NAFDConnector && $AFD_CONNECTOR != AsyncAfdEPConnector ]] ||
