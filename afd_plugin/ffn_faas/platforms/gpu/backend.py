@@ -37,8 +37,11 @@ class DeepEPM2NFFNBackend:
     ``receiver_exited`` run on the receiver thread; ``close`` then releases
     the runtime, the compute groups and the weights, in that order.
     ``cancel_receive`` can end an idle receive because the M2N control plane
-    owns an abortable NCCL group.
+    owns an abortable NCCL group. ``runner_type`` is the routed-experts runner
+    ``prepare`` constructs; ``AsyncAfdEPFFNBackend`` substitutes its own.
     """
+
+    runner_type: type[GPUFFNRoutedExpertsModelRunner] = GPUFFNRoutedExpertsModelRunner
 
     def __init__(self, settings: GPUFFNConfig, args: Namespace) -> None:
         """Hold the CPU-side launch facts; native work starts in ``prepare``."""
@@ -85,7 +88,7 @@ class DeepEPM2NFFNBackend:
         environment.initialize_device(config)
         environment.initialize_compute(config)
         with set_current_vllm_config(config):
-            self.runner = GPUFFNRoutedExpertsModelRunner(
+            self.runner = self.runner_type(
                 config,
                 environment.device,
                 afd_cudagraph_policy=cudagraph_policy,

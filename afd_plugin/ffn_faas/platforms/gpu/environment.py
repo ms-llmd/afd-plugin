@@ -66,13 +66,22 @@ class GPUFFNEnvironment(FFNEnvironmentBase[GPUFFNConfig]):
         from vllm.platforms import current_platform
         from vllm.platforms.interface import set_assigned_physical_gpu_ids
 
+        from afd_plugin.config import ASYNC_AFDEP_CONNECTOR
+        from afd_plugin.connectors.gpu.deepep_m2n.async_connector import (
+            AsyncAfdEPConfig,
+        )
         from afd_plugin.connectors.gpu.deepep_m2n.connector import (
             MIN_SM_MAJOR,
             DeepEPM2NConfig,
         )
         from afd_plugin.connectors.gpu.deepep_m2n.transport import load_transport
 
-        connector_config = DeepEPM2NConfig.from_mapping(settings.connector_extra_config)
+        config_type: type[DeepEPM2NConfig] = (
+            AsyncAfdEPConfig
+            if settings.connector == ASYNC_AFDEP_CONNECTOR
+            else DeepEPM2NConfig
+        )
+        connector_config = config_type.from_mapping(settings.connector_extra_config)
         load_transport(connector_config.transport)
 
         # Same step as vLLM's GPU Worker.init_device: register --device-ids

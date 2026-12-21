@@ -76,26 +76,29 @@ def create_ffn_engine_parser() -> ArgumentParser:
 
 
 def configure_ffn_engine_args(
-    args: Namespace, *, connector: str
+    args: Namespace, *, connector: str | tuple[str, ...]
 ) -> tuple[AFDConfig, FFNLauncherEnvironment]:
     """Validate the native engine arguments against the F-only launcher.
 
     Applies vLLM serve's positional-model precedence, parses the FFN-role AFD
-    config, requires ``connector``, and requires the launcher ``WORLD_SIZE``,
-    ``--data-parallel-size`` and ``afd.num_ffn_ranks`` to agree. With several
-    FFN ranks, an omitted ``--data-parallel-rank`` is taken from ``RANK``. With
-    one, the DP rank stays unset: vLLM treats an explicit DP rank as external
-    DP load balancing, which it refuses at DP 1, and its default rank 0 is the
-    launcher's. So at DP 1 a ``--data-parallel-rank`` that matches ``RANK`` is
-    accepted and cleared. Mutates ``args`` so ``EngineArgs.from_cli_args`` sees
-    the resolved model and DP rank.
+    config, requires ``connector`` (one of them, if several), and requires the
+    launcher ``WORLD_SIZE``, ``--data-parallel-size`` and ``afd.num_ffn_ranks``
+    to agree. With several FFN ranks, an omitted ``--data-parallel-rank`` is
+    taken from ``RANK``. With one, the DP rank stays unset: vLLM treats an
+    explicit DP rank as external DP load balancing, which it refuses at DP 1,
+    and its default rank 0 is the launcher's. So at DP 1 a ``--data-parallel-
+    rank`` that matches ``RANK`` is accepted and cleared. Mutates ``args`` so
+    ``EngineArgs.from_cli_args`` sees the resolved model and DP rank.
     """
     if args.model_tag is not None:
         # Match vLLM serve's positional-model precedence.
         args.model = args.model_tag
     afd = parse_afd_config(args.additional_config, expected_role="ffn")
-    if afd.connector != connector:
-        raise ValueError(f"this standalone FFN backend requires {connector}")
+    connectors = (connector,) if isinstance(connector, str) else connector
+    if afd.connector not in connectors:
+        raise ValueError(
+            f"this standalone FFN backend requires {' or '.join(connectors)}"
+        )
     launcher = read_ffn_launcher_environment()
     if (
         launcher.world_size != afd.num_ffn_ranks

@@ -84,6 +84,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.distributed as dist
+from torch.distributed import Store
 from torch.distributed.distributed_c10d import _abort_process_group
 from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.utils.fp8_utils import (
@@ -165,7 +166,8 @@ logger = init_logger(__name__)
 # 8: the FFN runs each layer as vLLM's FusedMoEKernel on global expert ids and
 # reports the one ``payload_format`` it takes (``fp8_use_ue8m0`` replaces
 # ``fp8_scale_pow2``); the ``payload_format`` option is gone.
-PROTOCOL_VERSION = "deepep_m2n/8"
+# 9: ``async_mode`` (AsyncAfdEPConnector) must match on every rank.
+PROTOCOL_VERSION = "deepep_m2n/9"
 # Removed option: the wire format follows the FFN's experts kernels.
 DEPRECATED_PAYLOAD_FORMAT_OPTION = "payload_format"
 # ExpertsSpec.expert_alignment of experts that read no grouped rows: the
@@ -534,6 +536,7 @@ def local_handshake_info(
     ffn_deployment: dict[str, Any] | None,
     sm: tuple[int, int],
     topology: RankTopology,
+    async_mode: bool = False,
 ) -> dict[str, Any]:
     return {
         "protocol": PROTOCOL_VERSION,
@@ -556,6 +559,7 @@ def local_handshake_info(
         "network": str(config.network.to_mapping()),
         "ffn_deployment": ffn_deployment,
         "topology": topology.to_mapping(),
+        "async_mode": async_mode,
     }
 
 
@@ -571,6 +575,9 @@ _MUST_MATCH = (
     "network",
     "bucket_granularity",
     "cpu_sync_min_tokens",
+    # A sync rank and an async rank would deadlock: one waits for control
+    # payloads the other never sends.
+    "async_mode",
 )
 
 
@@ -996,17 +1003,7 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
         # from its CUDA-graph sizes, the FFN adopts them in the handshake.
         self.bucket_ladder: tuple[int, ...] | None = None
         if not self.is_ffn:
-            assert self.attn_tp_size is not None
-            assert self.capacity_tokens_per_rank is not None
-            self.bucket_ladder = bucket_ladder(
-                capacity_tokens_per_rank=self.capacity_tokens_per_rank,
-                cudagraph_capture_sizes=(
-                    vllm_config.compilation_config.cudagraph_capture_sizes or ()
-                ),
-                attn_tp_size=self.attn_tp_size,
-                bucket_granularity=self.config.bucket_granularity,
-                cpu_sync_min_tokens=self.config.cpu_sync_min_tokens,
-            )
+            self.bucket_ladder = self._resolve_bucket_ladder()
         self.num_lanes = resolve_num_lanes(self.config, vllm_config)
         # ``local_rank`` is vLLM's logical local rank (the world group's). The
         # worker runs on its visible ordinal, which differs under
@@ -1019,6 +1016,8 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
         self._timeout = timedelta(seconds=afd_config.afd_process_group_timeout_s)
         self.group: dist.ProcessGroup | None = None
         self.bootstrap_group: dist.ProcessGroup | None = None
+        # The bootstrap group's rendezvous store (host traffic only).
+        self.bootstrap_store: Store | None = None
         # The lanes' group: the bootstrap group, or one in transport order.
         self.transport_group: dist.ProcessGroup | None = None
         self.transport: TransportLayout | None = None
@@ -1047,7 +1046,57 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
         self._handoff_skipped = 0
         self._op_id = next(_CONNECTOR_IDS)
         self._initialized = False
-        self.control_plane: DeepEPM2NAFDControlPlane = DeepEPM2NAFDControlPlane(self)
+        self.control_plane: DeepEPM2NAFDControlPlane | None = self._make_control_plane()
+
+    # ==============================
+    # Extension hooks (subclasses change the step model; defaults are the
+    # synchronous control-plane connector)
+    # ==============================
+
+    @property
+    def async_mode(self) -> bool:
+        """Whether steps run without a control plane (reported in the
+        handshake, which rejects mixed sync and async ranks)."""
+        return False
+
+    def _make_control_plane(self) -> DeepEPM2NAFDControlPlane | None:
+        return DeepEPM2NAFDControlPlane(self)
+
+    def _needs_control_group(self) -> bool:
+        """The NCCL ``afd_deepep_m2n`` group carries only control payloads."""
+        return True
+
+    def _resolve_bucket_ladder(self) -> tuple[int, ...]:
+        """Attention: buckets below the capacity, from its CUDA-graph sizes."""
+        assert self.attn_tp_size is not None
+        assert self.capacity_tokens_per_rank is not None
+        return bucket_ladder(
+            capacity_tokens_per_rank=self.capacity_tokens_per_rank,
+            cudagraph_capture_sizes=(
+                self.vllm_config.compilation_config.cudagraph_capture_sizes or ()
+            ),
+            attn_tp_size=self.attn_tp_size,
+            bucket_granularity=self.config.bucket_granularity,
+            cpu_sync_min_tokens=self.config.cpu_sync_min_tokens,
+        )
+
+    def _precompile_buckets(self) -> tuple[tuple[int, bool], ...]:
+        """``(bucket, do_cpu_sync)`` pairs compiled collectively at startup."""
+        assert self.bucket_ladder is not None
+        assert self.capacity_tokens_per_rank is not None
+        return precompile_buckets(
+            self.bucket_ladder,
+            self.capacity_tokens_per_rank,
+            self.config.cpu_sync_min_tokens,
+        )
+
+    def _initial_stage_plans(self) -> dict[int, StagePlan]:
+        """Plans installed after the handshake; the control plane fills them
+        per step."""
+        return {}
+
+    def _keep_bootstrap_store(self, store: Store) -> None:
+        self.bootstrap_store = store
 
     # ==============================
     # Lifecycle
@@ -1066,6 +1115,7 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
             rank=self.world_rank,
             group_name=BOOTSTRAP_GROUP_NAME,
             timeout=self._timeout,
+            store_callback=self._keep_bootstrap_store,
         )
         info = local_handshake_info(
             role=self.afd_config.role,
@@ -1086,6 +1136,7 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
             ),
             sm=torch.cuda.get_device_capability(self.device),
             topology=discover_local_topology(self.world_rank, self.device),
+            async_mode=self.async_mode,
         )
         infos: list[dict[str, Any] | None] = [None] * self.layout.union_size
         dist.all_gather_object(infos, info, group=self.bootstrap_group)
@@ -1176,16 +1227,18 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
                 else "do_expand=True (expert-major, expert_input_alignment="
                 f"{self.expert_alignment})",
             )
+        self.stage_plans = self._initial_stage_plans()
         # Never the lanes' bootstrap group: the control plane's close() aborts
         # this group to cancel a pending receive.
-        self.group = init_afd_process_group(
-            backend="nccl",
-            init_method=self._rendezvous,
-            world_size=self.layout.union_size,
-            rank=self.world_rank,
-            group_name=PROCESS_GROUP_NAME,
-            timeout=self._timeout,
-        )
+        if self._needs_control_group():
+            self.group = init_afd_process_group(
+                backend="nccl",
+                init_method=self._rendezvous,
+                world_size=self.layout.union_size,
+                rank=self.world_rank,
+                group_name=PROCESS_GROUP_NAME,
+                timeout=self._timeout,
+            )
         try:
             self.lanes = backend.build_lanes(self._lane_build_context())
             self._check_lane_roles()
@@ -1266,7 +1319,8 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
     def close(self) -> None:
         """Cancel the control receive and destroy the lanes; safe after
         partial init and on repeat calls."""
-        self.control_plane.close()
+        if self.control_plane is not None:
+            self.control_plane.close()
         _CONNECTORS.pop(self._op_id, None)
         if self.lanes is not None:
             self.lanes.close()
@@ -1760,13 +1814,7 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
         JIT builds them now instead of on the first step of each size. Graph
         buckets compile during CUDA-graph capture.
         """
-        assert self.bucket_ladder is not None
-        assert self.capacity_tokens_per_rank is not None
-        buckets = precompile_buckets(
-            self.bucket_ladder,
-            self.capacity_tokens_per_rank,
-            self.config.cpu_sync_min_tokens,
-        )
+        buckets = self._precompile_buckets()
         assert self.lanes is not None
         start = time.perf_counter()
         for lane in self.lanes:

@@ -111,16 +111,21 @@ afd_colocation_commands() {
     [[ $AFD_CONNECTOR == P2pNcclAFDConnector ]] && GATE_ON_ATTENTION=false CONNECTOR_CONFIG=
     [[ -n $CONNECTOR_CONFIG ]] && CONNECTOR_CONFIG=", \"connector_extra_config\": {${CONNECTOR_CONFIG}}"
 
-    # The FFN service runs DeepEPM2NAFDConnector at FFN TP 1, so that is its
-    # default; any other connector keeps `vllm serve`.
+    # The FFN service runs DeepEPM2NAFDConnector and AsyncAfdEPConnector at FFN
+    # TP 1, so that is their default; any other connector keeps `vllm serve`.
+    # AsyncAfdEPConnector runs only on the service.
     local default_launch=worker
-    [[ $AFD_CONNECTOR == DeepEPM2NAFDConnector ]] && default_launch=faas
+    [[ $AFD_CONNECTOR == DeepEPM2NAFDConnector || $AFD_CONNECTOR == AsyncAfdEPConnector ]] && default_launch=faas
     FFN_LAUNCH=${FFN_LAUNCH:-$default_launch}
     case $FFN_LAUNCH in
-        worker) ;;
-        faas) if [[ $AFD_CONNECTOR != DeepEPM2NAFDConnector ]] || ((${FFN_TP:-1} != 1)); then
-                  echo "FFN_LAUNCH=faas (the FFN service) needs DeepEPM2NAFDConnector and" \
-                       "FFN_TP=1, got $AFD_CONNECTOR and FFN_TP=${FFN_TP:-1}" >&2
+        worker) if [[ $AFD_CONNECTOR == AsyncAfdEPConnector ]]; then
+                    echo "AsyncAfdEPConnector runs the FFN on the FFN service only; unset FFN_LAUNCH=worker" >&2
+                    exit 1
+                fi ;;
+        faas) if [[ $AFD_CONNECTOR != DeepEPM2NAFDConnector && $AFD_CONNECTOR != AsyncAfdEPConnector ]] ||
+                 ((${FFN_TP:-1} != 1)); then
+                  echo "FFN_LAUNCH=faas (the FFN service) needs DeepEPM2NAFDConnector or" \
+                       "AsyncAfdEPConnector and FFN_TP=1, got $AFD_CONNECTOR and FFN_TP=${FFN_TP:-1}" >&2
                   exit 1
               fi ;;
         *) echo "FFN_LAUNCH must be faas or worker, got '$FFN_LAUNCH'" >&2; exit 1 ;;

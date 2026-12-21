@@ -17,7 +17,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
-from afd_plugin.config import DEEPEP_M2N_CONNECTOR
+from afd_plugin.config import DEEPEP_M2N_CONNECTOR, DEEPEP_M2N_CONNECTORS
 from afd_plugin.ffn_faas.interfaces import FFNLaunch
 from afd_plugin.ffn_faas.platforms.gpu.settings import (
     FFN_GRAPH_MODE,
@@ -39,6 +39,12 @@ def create_backend(settings: GPUFFNConfig, args: Namespace) -> FFNBackend:
     torch, vLLM and afdEP load inside the launched F process and an import
     failure is reported as a FAILED service rather than a usage error.
     """
+    if settings.async_afdep:
+        from afd_plugin.ffn_faas.platforms.gpu.async_backend import (
+            AsyncAfdEPFFNBackend,
+        )
+
+        return AsyncAfdEPFFNBackend(settings, args)
     from afd_plugin.ffn_faas.platforms.gpu.backend import DeepEPM2NFFNBackend
 
     return DeepEPM2NFFNBackend(settings, args)
@@ -91,15 +97,16 @@ class GPUDeepEPM2NAdapter:
     def configure(self, args: Namespace) -> FFNLaunch:
         """Validate the launch on the CPU and describe the backend to build.
 
-        ``additional_config["afd"]`` must select ``DeepEPM2NAFDConnector`` in
-        the ``ffn`` role, and the ``torchrun`` ``WORLD_SIZE``,
-        ``--data-parallel-size`` and ``afd.num_ffn_ranks`` must agree. TP is 1
-        with expert parallelism, so vLLM's EP group is the F world. The model
-        path is resolved without interpreting its architecture; vLLM and the
-        AFD model registry own model selection. Raises ``ValueError`` or
-        ``OSError``, which the entry point reports as a usage error.
+        ``additional_config["afd"]`` must select ``DeepEPM2NAFDConnector`` or
+        ``AsyncAfdEPConnector`` in the ``ffn`` role, and the ``torchrun``
+        ``WORLD_SIZE``, ``--data-parallel-size`` and ``afd.num_ffn_ranks`` must
+        agree. TP is 1 with expert parallelism, so vLLM's EP group is the F
+        world. The model path is resolved without interpreting its
+        architecture; vLLM and the AFD model registry own model selection.
+        Raises ``ValueError`` or ``OSError``, which the entry point reports as
+        a usage error.
         """
-        afd, launcher = configure_ffn_engine_args(args, connector=DEEPEP_M2N_CONNECTOR)
+        afd, launcher = configure_ffn_engine_args(args, connector=DEEPEP_M2N_CONNECTORS)
         if args.tensor_parallel_size != 1 or not args.enable_expert_parallel:
             raise ValueError(
                 "GPU standalone FFN requires --tensor-parallel-size 1 and "
@@ -114,6 +121,7 @@ class GPUDeepEPM2NAdapter:
             local_rank=launcher.local_rank,
             graph=uses_cuda_graphs(args),
             dbo=bool(args.enable_dbo),
+            connector=afd.connector,
             connector_extra_config=MappingProxyType(dict(afd.connector_extra_config)),
             shutdown_timeout=args.receiver_shutdown_timeout,
         )

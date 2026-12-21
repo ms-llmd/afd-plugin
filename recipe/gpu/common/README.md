@@ -89,7 +89,7 @@ Every setting is an environment variable; the defaults reproduce the recipe.
 | `ATTN_TP` / `FFN_TP` | recipe | TP size of the Attention / FFN role. |
 | `CUDAGRAPH_CAPTURE_SIZES` | recipe | Ascending decode graph sizes (graph recipes). |
 | `AFD_CONNECTOR` | recipe | Connector class, for example `P2pNcclAFDConnector` to run an M2N recipe on NCCL P2P. |
-| `FFN_LAUNCH` | `faas` for `DeepEPM2NAFDConnector`, else `worker`; the FP8 recipes set `worker` | How the FFN starts: `faas` on the standalone FFN service, `worker` as `vllm serve`; see [FFN launch](#ffn-launch). |
+| `FFN_LAUNCH` | `faas` for `DeepEPM2NAFDConnector` and `AsyncAfdEPConnector`, else `worker`; the FP8 recipes set `worker` | How the FFN starts: `faas` on the standalone FFN service, `worker` as `vllm serve`; see [FFN launch](#ffn-launch). |
 | `VLLM_ARGS` | empty | Extra engine flags for both roles. |
 | `ATTN_ARGS` / `FFN_ARGS` | empty | Extra flags for one role; under `faas`, `FFN_ARGS` also takes the service's own flags. |
 | `M2N_EXTRA_CONFIG` | empty | Extra `connector_extra_config` members, for example `'"expert_num_sms": 130'`. |

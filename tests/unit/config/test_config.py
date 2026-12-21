@@ -131,17 +131,45 @@ def test_parse_async_dp_config_from_async_alias():
     assert config.async_dp is True
 
 
-def test_async_dp_requires_async_connector():
-    with pytest.raises(ValueError, match="AFD async mode requires"):
-        parse_afd_config(
-            {
-                "afd": {
-                    "connector": "CAMP2pAFDConnector",
-                    "role": "attention",
-                    "async": True,
-                },
-            },
-        )
+@pytest.mark.parametrize(
+    ("connector", "accepted"),
+    [
+        ("CAMAsyncAFDConnector", True),
+        ("CAMAsyncMegaAFDConnector", True),
+        ("AsyncAfdEPConnector", True),
+        ("CAMP2pAFDConnector", False),
+        ("DeepEPM2NAFDConnector", False),
+    ],
+)
+def test_async_dp_is_accepted_only_for_async_connectors(connector, accepted):
+    """``async: true`` parses only for the connectors that implement it.
+
+    Why: a sync connector with the async engine patches would run without the
+    DP coordination its control plane depends on.
+    """
+    raw = {"afd": {"connector": connector, "role": "attention", "async": True}}
+
+    if accepted:
+        assert parse_afd_config(raw).async_dp is True
+    else:
+        with pytest.raises(ValueError, match="AFD async mode requires connector in"):
+            parse_afd_config(raw)
+
+
+@pytest.mark.parametrize(("afd", "accepted"), [({}, True), ({"async": False}, False)])
+def test_async_afdep_connector_name_selects_async_mode(afd, accepted):
+    """``AsyncAfdEPConnector`` alone parses as async mode; an explicit
+    ``async: false`` contradicts the name and is rejected.
+
+    Why: the async-DP engine patches key on ``async_dp``, not the name.
+    """
+    raw = {"afd": {"connector": "AsyncAfdEPConnector", "role": "ffn", **afd}}
+
+    if accepted:
+        assert parse_afd_config(raw).async_dp is True
+    else:
+        with pytest.raises(ValueError, match="AsyncAfdEPConnector is async-only"):
+            parse_afd_config(raw)
 
 
 def test_original_common_afd_field_aliases_are_supported():
@@ -193,18 +221,17 @@ def test_is_afd_active_requires_common_config_validity():
         ("CAMAsyncAFDConnector", True, True),
         ("CAMAsyncAFDConnector", False, False),
         ("CAMP2pAFDConnector", False, False),
+        # The name alone selects async mode.
+        ("AsyncAfdEPConnector", None, True),
     ],
 )
 def test_is_afd_async_dp_is_selector_not_activation_validator(
     connector, enabled, expected
 ):
-    source = {
-        "afd": {
-            "connector": connector,
-            "async": enabled,
-            "role": "decode",
-        },
-    }
+    afd = {"connector": connector, "role": "decode"}
+    if enabled is not None:
+        afd["async"] = enabled
+    source = {"afd": afd}
 
     assert is_afd_async_dp(SimpleNamespace(additional_config=source)) is expected
     with pytest.raises(ValueError, match="AFD role must be one of"):

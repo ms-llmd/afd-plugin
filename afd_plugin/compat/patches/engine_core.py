@@ -28,12 +28,19 @@ from afd_plugin.compat.vllm import TARGET_VLLM_VERSION
 from afd_plugin.compat.vllm import (
     is_target_vllm_compatible as _is_target_vllm_compatible,
 )
-from afd_plugin.config import AFDConfig, parse_optional_afd_config
+from afd_plugin.config import (
+    ASYNC_AFDEP_CONNECTOR,
+    ASYNC_AFDEP_IDLE_SLEEP_US_KEY,
+    AFDConfig,
+    parse_optional_afd_config,
+)
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.v1.executor import Executor
     from vllm.v1.kv_cache_interface import KVCacheConfig
+
+MICROSECONDS_PER_SECOND = 1_000_000
 
 
 # Upstream source: vLLM v0.34.0 (62d4bc3c7e33b1b6c906e233e6af2d3506c482ca),
@@ -465,6 +472,41 @@ def _run_ffn_busy_loop(self, core_module: Any) -> None:
     raise SystemExit
 
 
+def _run_attention_idle_pump_loop(self, idle_sleep_s: float) -> None:
+    """The native (non-DP) busy loop that never blocks while idle.
+
+    Every Attention rank must issue every step's exchanges, because the FFN
+    waits on the GPU for all of them; there are no DP waves in async mode.
+    So a rank with nothing to run steps a dummy batch, as vLLM's DP busy loop
+    does inside a wave, and polls the input queue instead of blocking on it.
+    """
+    self.process_input_queue_block = False
+    while self._handle_shutdown():
+        self._process_input_queue()
+        self._maybe_publish_request_counts()
+        executed = self._process_engine_step()
+        self._maybe_publish_request_counts()
+        if not executed and not self.model_executor.is_sleeping:
+            self.execute_dummy_batch()
+            if idle_sleep_s > 0:
+                time.sleep(idle_sleep_s)
+
+    raise SystemExit
+
+
+def _async_afdep_idle_sleep_s(self) -> float | None:
+    """Idle-step sleep for an async afdEP Attention engine, else None."""
+    config = _get_afd_config(getattr(self, "vllm_config", None))
+    if (
+        config is None
+        or config.role != "attention"
+        or config.connector != ASYNC_AFDEP_CONNECTOR
+    ):
+        return None
+    sleep_us = int(config.connector_extra_config.get(ASYNC_AFDEP_IDLE_SLEEP_US_KEY, 0))
+    return sleep_us / MICROSECONDS_PER_SECOND
+
+
 def _stop_ffn_worker_loop(self) -> None:
     model_executor = getattr(self, "model_executor", None)
     if model_executor is None:
@@ -560,10 +602,21 @@ def _with_ffn_busy_loop(
     def ffn_busy_loop(self):
         _run_ffn_busy_loop(self, core_module)
 
+    # vLLM's fault-tolerant wrapper calls the loop with ``self`` only.
+    @core_module.fault_tolerant_wrapper
+    def attention_idle_pump_loop(self):
+        idle_sleep_s = _async_afdep_idle_sleep_s(self)
+        assert idle_sleep_s is not None
+        _run_attention_idle_pump_loop(self, idle_sleep_s)
+
     # Upstream source: vLLM v0.34.0 (62d4bc3c7e33b1b6c906e233e6af2d3506c482ca),
     # vllm/v1/engine/core.py::EngineCoreProc/DPEngineCoreProc.run_busy_loop.
     # Patch reason: FFN engines use a connector loop in place of the scheduler.
-    # Patch functionality: select the fault-tolerant FFN loop for that role.
+    # Async afdEP Attention engines must keep feeding the FFN's per-layer
+    # exchanges while idle.
+    # Patch functionality: select the fault-tolerant FFN loop for that role,
+    # and a non-blocking loop that runs a dummy batch whenever no step
+    # executed for async afdEP Attention engines.
     # Expansion exception: delegate the long native DP loop and the base loop
     # to their corresponding already-decorated methods. Each path enters
     # fault tolerance once and vLLM retains elastic-EP scheduling.
@@ -575,6 +628,10 @@ def _with_ffn_busy_loop(
         if _is_afd_ffn_engine(self):
             return ffn_busy_loop(self)
         # ### PATCH END: AFD FFN connector busy loop
+        # ### PATCH START: AFD async afdEP Attention idle pump
+        if _async_afdep_idle_sleep_s(self) is not None:
+            return attention_idle_pump_loop(self)
+        # ### PATCH END: AFD async afdEP Attention idle pump
         return native_busy_loop(self)
 
     return run_busy_loop

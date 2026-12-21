@@ -152,9 +152,13 @@ class GPUFFNRoutedExpertsModelRunner(GPUFFNModelRunner):
                 is_warmup=is_warmup,
                 is_graph_replaying=is_graph_replaying,
             )
+        stage_ids = sorted(int(stage_idx) for stage_idx in dp_metadata_list) or [0]
+        return self._run_step(stage_ids)
+
+    def _run_step(self, stage_ids: list[int]) -> torch.Tensor | None:
+        """One step: every MoE layer on every stage, then join the lanes."""
         connector = self.routed_connector
         experts = self._require_experts()
-        stage_ids = sorted(int(stage_idx) for stage_idx in dp_metadata_list) or [0]
         # vLLM's Humming kernels read the forward context in apply() and
         # assert without one; routing already ran on Attention, so it is empty.
         with set_forward_context(attn_metadata=None, vllm_config=self.vllm_config):

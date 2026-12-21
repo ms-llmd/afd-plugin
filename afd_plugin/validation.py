@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Final
 
 from afd_plugin.config import (
     AFD_ASYNC_CONNECTOR,
+    ASYNC_AFDEP_CONNECTOR,
     CAMP2P_CONNECTOR,
     DEEPEP_M2N_CONNECTORS,
     MEGA_CONNECTOR,
@@ -60,6 +61,12 @@ ATTENTION_ROUTING_MODEL_ARCHITECTURES: Final[tuple[str, ...]] = (
     "Gemma4RoutedExperts",
     "Qwen3_5MoeForConditionalGeneration",
     "DeepseekV4ForCausalLM",
+)
+# Models validated with AsyncAfdEPConnector in async mode.
+# Attention and the FFN service name the model differently.
+ASYNC_AFDEP_MODEL_ARCHITECTURES: Final[tuple[str, ...]] = (
+    "Qwen3MoeForCausalLM",
+    "Qwen3MoeRoutedExperts",
 )
 # Routing models whose MoE block has no sequence-parallel split under AFD (AFD
 # pins DeepSeek-V4's off; Gemma 4's has none), so every Attention TP rank would
@@ -153,6 +160,34 @@ def validate_async_cam_attention_graph(vllm_config: VllmConfig) -> None:
         raise RuntimeError("Async CAM Attention graph does not support PP or CP")
 
 
+def _validate_async_afdep(vllm_config: VllmConfig, afd_config: AFDConfig) -> None:
+    """Deployment limits of ``AsyncAfdEPConnector`` (async-only).
+
+    The FFN finds a step's boundary by counting MoE layers on both DBO lanes,
+    so every rank runs two lanes and the same MoE layer sequence each step
+    (no speculative decoding). Only Qwen3 MoE is validated in async mode.
+    """
+    parallel = vllm_config.parallel_config
+    if not parallel.use_ubatching or parallel.num_ubatches != MRV2_NUM_UBATCHES:
+        raise RuntimeError(
+            f"{afd_config.connector} async mode requires --enable-dbo "
+            f"({MRV2_NUM_UBATCHES} micro-batches) on both roles"
+        )
+    if vllm_config.speculative_config is not None:
+        raise RuntimeError(
+            f"{afd_config.connector} async mode does not support speculative decoding"
+        )
+    architectures = vllm_config.model_config.hf_config.architectures
+    if not any(
+        architecture.removeprefix("AFD") in ASYNC_AFDEP_MODEL_ARCHITECTURES
+        for architecture in architectures
+    ):
+        raise RuntimeError(
+            f"{afd_config.connector} async mode supports only "
+            f"{ASYNC_AFDEP_MODEL_ARCHITECTURES}, got {architectures}"
+        )
+
+
 def validate_gpu_model_runner_v2_config(
     vllm_config: VllmConfig,
     *,
@@ -216,6 +251,8 @@ def validate_gpu_model_runner_v2_config(
                     f"AFD {model} with {afd_config.connector} requires "
                     "tensor_parallel_size=1"
                 )
+    if afd_config.connector == ASYNC_AFDEP_CONNECTOR:
+        _validate_async_afdep(vllm_config, afd_config)
     validate_no_pp_or_cp(vllm_config)
     validate_afd_world_size(vllm_config, afd_config)
     if (

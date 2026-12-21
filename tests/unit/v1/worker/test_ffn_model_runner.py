@@ -893,3 +893,23 @@ def test_ffn_worker_loop_logs_unexpected_thread_errors(caplog):
     with pytest.raises(RuntimeError, match="AFD FFN worker loop failed") as exc:
         worker.raise_ffn_loop_error_if_any()
     assert exc.value.__cause__ is expected_error
+
+
+def test_ffn_worker_rejects_async_afdep_mode():
+    """Purpose: a vLLM-worker FFN should refuse ``AsyncAfdEPConnector``
+    before building a runner.
+
+    Why: async mode runs its FFN only on the standalone FFN service.
+    """
+    worker = object.__new__(AFDFFNWorker)
+    worker.vllm_config = SimpleNamespace(
+        additional_config={
+            "afd": {
+                "connector": "AsyncAfdEPConnector",
+                "role": "ffn",
+            }
+        }
+    )
+
+    with pytest.raises(RuntimeError, match="only on the standalone FFN service"):
+        worker._make_model_runner()

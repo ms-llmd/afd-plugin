@@ -3,9 +3,9 @@
 """The GPU colocation launcher starts the FFN the way each recipe can run.
 
 Dry runs (``AFD_DRY_RUN=1``) of the real recipes: the BF16 and DeepSeek-V4-Flash
-DeepEP M2N recipes start the FFN on the standalone FFN service under
-``torchrun``, the FP8 and P2P recipes keep ``vllm serve``, and Attention always
-runs ``vllm serve``.
+DeepEP M2N recipes and the AsyncAfdEPConnector recipe start the FFN on the
+standalone FFN service under ``torchrun``, the FP8 and P2P recipes keep
+``vllm serve``, and Attention always runs ``vllm serve``.
 """
 
 from __future__ import annotations
@@ -43,13 +43,21 @@ GEMMA4_RECIPES = [r for r in BF16_M2N_RECIPES if r.parents[1].name == "gemma4_26
 DSV4_FLASH_RECIPES = launcher_recipes(
     f"DeepEPM2NAFDConnector/deepseek_v4_flash/{STAGE}/*.sh"
 )
-SERVICE_RECIPES = BF16_M2N_RECIPES + DSV4_FLASH_RECIPES
+ASYNC_RECIPES = launcher_recipes(f"AsyncAfdEPConnector/*/{STAGE}/*.sh")
+SERVICE_RECIPES = BF16_M2N_RECIPES + DSV4_FLASH_RECIPES + ASYNC_RECIPES
 WORKER_RECIPES = launcher_recipes(
     f"DeepEPM2NAFDConnector/qwen3_235b_a22b_fp8/{STAGE}/*.sh",
     f"P2pNcclAFDConnector/*/{STAGE}/*.sh",
 )
 QWEN3_GRAPH = M2N / "qwen3_30b_a3b" / STAGE / "2a2f_graph_dp2tp1.sh"
 P2P_QWEN3 = P2P / "qwen3_30b_a3b" / STAGE / "2a2f_graph_dp2tp1.sh"
+ASYNC_RECIPE = (
+    RECIPES
+    / "AsyncAfdEPConnector"
+    / "qwen3_30b_a3b"
+    / STAGE
+    / "2a2f_graph_dbo_dp2tp1_async.sh"
+)
 SERVICE = "-m afd_plugin.ffn_faas serve /models/m --backend gpu-deepep-m2n "
 FFN_HEAD = "--master-addr=vllm-ffn-dp-service"
 SERVICE_ERROR = "FFN_LAUNCH=faas (the FFN service) needs"
@@ -67,6 +75,7 @@ def test_recipe_sets_are_found() -> None:
     assert P2P_QWEN3 in WORKER_RECIPES and len(WORKER_RECIPES) >= 14
     assert len(GEMMA4_RECIPES) == 2
     assert len(DSV4_FLASH_RECIPES) == 2
+    assert ASYNC_RECIPES == [ASYNC_RECIPE]
 
 
 @pytest.mark.parametrize("recipe", SERVICE_RECIPES, ids=recipe_id)
@@ -217,8 +226,13 @@ def test_attention_only_pod_starts_no_ffn() -> None:
         (P2P_QWEN3, {"FFN_LAUNCH": "faas"}, SERVICE_ERROR),
         (QWEN3_GRAPH, {"FFN_TP": "2"}, SERVICE_ERROR),
         (QWEN3_GRAPH, {"FFN_LAUNCH": "service"}, "FFN_LAUNCH must be faas or worker"),
+        (
+            ASYNC_RECIPE,
+            {"FFN_LAUNCH": "worker"},
+            "AsyncAfdEPConnector runs the FFN on the FFN service only",
+        ),
     ],
-    ids=["p2p", "ffn-tp2", "unknown"],
+    ids=["p2p", "ffn-tp2", "unknown", "async-worker"],
 )
 def test_ffn_service_launch_errors(
     recipe: Path, env: dict[str, str], error: str
@@ -228,3 +242,15 @@ def test_ffn_service_launch_errors(
     assert result.returncode == 1
     assert error in result.stderr
     assert not result.stdout
+
+
+def test_async_recipe_selects_async_mode_by_the_connector_name() -> None:
+    """Purpose: the async afdEP recipe should give both roles
+    ``AsyncAfdEPConnector`` and no ``async`` field.
+
+    Why: the connector name selects async mode, whose connector-driven FFN
+    loop runs only on the service (checked with the other service recipes).
+    """
+    for command in commands(ASYNC_RECIPE).values():
+        assert '"connector": "AsyncAfdEPConnector",' in command
+        assert '"async"' not in command

@@ -17,6 +17,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
+from afd_plugin.config import ASYNC_AFDEP_CONNECTOR, DEEPEP_M2N_CONNECTOR
 from afd_plugin.ffn_faas.platforms.launch import validate_ffn_rank_settings
 
 SINGLE_LANE = 1
@@ -36,10 +37,17 @@ class GPUFFNConfig:
     local_rank: int = 0
     graph: bool = False
     dbo: bool = False
+    # ``DeepEPM2NAFDConnector`` or ``AsyncAfdEPConnector`` (async mode).
+    connector: str = DEEPEP_M2N_CONNECTOR
     connector_extra_config: Mapping[str, Any] = field(
         default_factory=lambda: MappingProxyType({})
     )
     shutdown_timeout: float = 5.0
+
+    @property
+    def async_afdep(self) -> bool:
+        """Whether this rank serves ``AsyncAfdEPConnector`` in async mode."""
+        return self.connector == ASYNC_AFDEP_CONNECTOR
 
     def __post_init__(self) -> None:
         """Reject launches no Attention peer could pair with, on the CPU.
