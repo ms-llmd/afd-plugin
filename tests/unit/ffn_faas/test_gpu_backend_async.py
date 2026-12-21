@@ -19,8 +19,8 @@ from tests.unit.fakes.afdep import (  # noqa: E402
 
 install_fake_afdep()
 try:
-    from afd_plugin.ffn_faas.platforms.gpu import backend as backend_module
-    from afd_plugin.v1.worker.ffn_async_routed_experts_model_runner import (  # noqa: E402
+    from afd_plugin.ffn_faas.platforms.gpu.async_backend import (  # noqa: E402
+        AsyncAfdEPFFNBackend,
         GPUFFNAsyncRoutedExpertsModelRunner,
     )
 finally:
@@ -49,10 +49,9 @@ def _async_runner(events: list, *, steps_to_stop: int):
 
 
 def _backend(runner, *, receiving: bool):
-    backend = object.__new__(backend_module.DeepEPM2NFFNBackend)
+    backend = object.__new__(AsyncAfdEPFFNBackend)
     backend.runner = runner
     backend._cancel_requested = threading.Event()
-    backend._async = True
     backend._receiving = receiving
     return backend
 

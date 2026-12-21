@@ -1,6 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
-"""Connector-driven FFN runner for ``AsyncAfdEPConnector`` in async mode."""
+"""The FFN service in ``AsyncAfdEPConnector`` async mode.
+
+Async mode runs the FFN only here, on the standalone FFN service, never as a
+``vllm serve`` FFN Worker. ``GPUFFNAsyncRoutedExpertsModelRunner`` drives the
+steps without a control plane, and ``AsyncAfdEPFFNBackend`` adapts the
+service lifecycle to its agreed stop step. ``create_backend`` selects this
+backend when the launch sets ``AsyncAfdEPConnector`` with ``async: true``.
+"""
 
 from __future__ import annotations
 
@@ -13,6 +20,7 @@ from vllm.config import VllmConfig
 
 from afd_plugin.connectors import AFDConnectorBase
 from afd_plugin.connectors.gpu.deepep_m2n.async_connector import AsyncAfdEPConnector
+from afd_plugin.ffn_faas.platforms.gpu.backend import DeepEPM2NFFNBackend
 from afd_plugin.v1.worker.cuda_graph import AFDCUDAGraphPolicy
 from afd_plugin.v1.worker.ffn_routed_experts_model_runner import (
     GPUFFNRoutedExpertsModelRunner,
@@ -34,9 +42,9 @@ class GPUFFNAsyncRoutedExpertsModelRunner(GPUFFNRoutedExpertsModelRunner):
     kernels and grows the allocator, so nothing is warmed on fake rows. With
     CUDA graphs on, the runner then captures one whole-step graph (capture
     launches nothing, so it needs no peers) and replays it for every later
-    step. It runs only on the standalone FFN service, whose backend calls
-    ``execute_connector_driven_step`` until it returns False, then ``drain``,
-    with the connector's default ``FFNExecutionSession``.
+    step. ``AsyncAfdEPFFNBackend`` calls ``execute_connector_driven_step``
+    until it returns False, then ``drain``, with the connector's default
+    ``FFNExecutionSession``.
     """
 
     def __init__(
@@ -133,4 +141,60 @@ class GPUFFNAsyncRoutedExpertsModelRunner(GPUFFNRoutedExpertsModelRunner):
         )
 
 
-__all__ = ["GPUFFNAsyncRoutedExpertsModelRunner"]
+def _never() -> bool:
+    return False
+
+
+class AsyncAfdEPFFNBackend(DeepEPM2NFFNBackend):
+    """``DeepEPM2NFFNBackend`` without a control plane.
+
+    Every step is driven by the data plane, and all ranks stop after one
+    agreed step. ``cancel_receive`` proposes that step, and ``receiver_exited``
+    keeps stepping up to it on the receiver thread, so the lanes close
+    collectively.
+    """
+
+    runner_type = GPUFFNAsyncRoutedExpertsModelRunner
+    _receiving = False
+
+    @property
+    def async_runner(self) -> GPUFFNAsyncRoutedExpertsModelRunner | None:
+        runner = self.runner
+        assert runner is None or isinstance(runner, GPUFFNAsyncRoutedExpertsModelRunner)
+        return runner
+
+    def start_receiver(self) -> None:
+        super().start_receiver()
+        self._receiving = True
+
+    def execute_step(self) -> bool:
+        """Run one step; ends after the agreed stop step, never on a local
+        request (a rank that stops early leaves the others waiting)."""
+        runner = self.async_runner
+        assert runner is not None
+        return runner.execute_connector_driven_step(cancel_requested=_never)
+
+    def cancel_receive(self) -> None:
+        """Propose the stop step; there is no control plane to close."""
+        self._cancel_requested.set()
+        if (runner := self.async_runner) is not None:
+            runner.request_stop()
+
+    def receiver_exited(self) -> None:
+        """Run the steps up to the agreed stop step, then record the exit.
+
+        The service loop leaves on a host stop before that step; every rank
+        must issue the same steps before the lanes close.
+        """
+        runner = self.async_runner
+        assert runner is not None
+        if self._receiving:
+            runner.request_stop()
+            while runner.execute_connector_driven_step(cancel_requested=_never):
+                pass
+            runner.drain()
+            runner.session.finish_receiver()
+        runner.mark_receiver_exited()
+
+
+__all__ = ["AsyncAfdEPFFNBackend", "GPUFFNAsyncRoutedExpertsModelRunner"]

@@ -39,6 +39,12 @@ def create_backend(settings: GPUFFNConfig, args: Namespace) -> FFNBackend:
     torch, vLLM and afdEP load inside the launched F process and an import
     failure is reported as a FAILED service rather than a usage error.
     """
+    if settings.async_afdep:
+        from afd_plugin.ffn_faas.platforms.gpu.async_backend import (
+            AsyncAfdEPFFNBackend,
+        )
+
+        return AsyncAfdEPFFNBackend(settings, args)
     from afd_plugin.ffn_faas.platforms.gpu.backend import DeepEPM2NFFNBackend
 
     return DeepEPM2NFFNBackend(settings, args)
@@ -116,6 +122,7 @@ class GPUDeepEPM2NAdapter:
             graph=uses_cuda_graphs(args),
             dbo=bool(args.enable_dbo),
             connector=afd.connector,
+            async_dp=afd.async_dp,
             connector_extra_config=MappingProxyType(dict(afd.connector_extra_config)),
             shutdown_timeout=args.receiver_shutdown_timeout,
         )

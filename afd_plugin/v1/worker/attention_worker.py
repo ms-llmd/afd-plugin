@@ -90,8 +90,8 @@ class AFDAttentionWorker(Worker):
         """Construct the AFD runner through the native worker factory hook."""
         return AFDAttentionModelRunnerV2(self.vllm_config, self.device)  # type: ignore[return-value]
 
-    # Upstream source: vLLM v0.32.0, vllm/v1/worker/gpu_worker.py,
-    # Worker.execute_dummy_batch; 5df63a7203cdb9328d824a27b682e77c7b9928be.
+    # Upstream source: vLLM v0.34.0, vllm/v1/worker/gpu_worker.py,
+    # Worker.execute_dummy_batch; 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca.
     # Patch reason: an idle async afdEP Attention rank steps dummy batches from
     # the engine busy loop. A dummy step returns without waiting for the GPU,
     # so the host could queue many steps ahead of what the FFN has served,
@@ -102,7 +102,9 @@ class AFDAttentionWorker(Worker):
     # of failing the engine while the deployment shuts down.
     # Signature: matches Worker.execute_dummy_batch exactly: (self) -> None.
     # Delegation exception: the native dummy run stays in super().
-    # Removal plan: remove with the async afdEP idle pump.
+    # Removal plan: remove with the async afdEP idle pump. The GPU sync is
+    # vllm-project/vllm#71878 (open: opt-in VLLM_DP_DUMMY_BATCH_SYNC); once it
+    # lands, set that instead and keep only the stop handling here.
     def execute_dummy_batch(self) -> None:
         # ### PATCH START: one idle step in flight; stop after the agreed step.
         try:

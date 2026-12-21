@@ -24,8 +24,8 @@ try:
     from afd_plugin.connectors.gpu.deepep_m2n.async_connector import (  # noqa: E402
         AsyncAfdEPConnector,
     )
-    from afd_plugin.v1.worker import (  # noqa: E402
-        ffn_async_routed_experts_model_runner as runner_module,
+    from afd_plugin.ffn_faas.platforms.gpu import (  # noqa: E402
+        async_backend as runner_module,
     )
     from afd_plugin.v1.worker import (  # noqa: E402
         ffn_routed_experts_model_runner as routed_module,

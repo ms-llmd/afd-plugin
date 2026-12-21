@@ -6,9 +6,7 @@ Imported inside the externally launched F process, after the adapter has
 validated the launch. No vLLM Worker, upstream ModelRunner, EngineCore,
 scheduler, KV cache or complete CausalLM is constructed. Step, graph, DBO and
 transport logic are not re-implemented: they belong to
-``GPUFFNRoutedExpertsModelRunner`` and ``DeepEPM2NAFDConnector`` (in
-``AsyncAfdEPConnector`` async mode: ``GPUFFNAsyncRoutedExpertsModelRunner``,
-which this service alone runs).
+``GPUFFNRoutedExpertsModelRunner`` and ``DeepEPM2NAFDConnector``.
 """
 
 from __future__ import annotations
@@ -19,24 +17,16 @@ from argparse import Namespace
 import torch
 from vllm.config import set_current_vllm_config
 
-from afd_plugin.config import ASYNC_AFDEP_CONNECTOR, parse_afd_config
 from afd_plugin.connectors.gpu.deepep_m2n.connector import DeepEPM2NAFDConnector
 from afd_plugin.ffn_faas.model_utils import parameter_storage_bytes
 from afd_plugin.ffn_faas.platforms.gpu.environment import GPUFFNEnvironment
 from afd_plugin.ffn_faas.platforms.gpu.settings import GPUFFNConfig
 from afd_plugin.ffn_faas.service import FFNService, ServicePhase
 from afd_plugin.model_executor.ffn.experts_shell import RoutedExpertsModel
-from afd_plugin.v1.worker.ffn_async_routed_experts_model_runner import (
-    GPUFFNAsyncRoutedExpertsModelRunner,
-)
 from afd_plugin.v1.worker.ffn_routed_experts_model_runner import (
     GPUFFNRoutedExpertsModelRunner,
 )
 from afd_plugin.validation import validate_gpu_model_runner_v2_config
-
-
-def _never() -> bool:
-    return False
 
 
 class DeepEPM2NFFNBackend:
@@ -47,13 +37,11 @@ class DeepEPM2NFFNBackend:
     ``receiver_exited`` run on the receiver thread; ``close`` then releases
     the runtime, the compute groups and the weights, in that order.
     ``cancel_receive`` can end an idle receive because the M2N control plane
-    owns an abortable NCCL group.
-
-    ``AsyncAfdEPConnector`` async mode has no control plane: every step is
-    driven by the data plane, and all ranks stop after one agreed step.
-    ``cancel_receive`` proposes that step, and ``receiver_exited`` keeps
-    stepping up to it on the receiver thread, so the lanes close collectively.
+    owns an abortable NCCL group. ``runner_type`` is the routed-experts runner
+    ``prepare`` constructs; ``AsyncAfdEPFFNBackend`` substitutes its own.
     """
+
+    runner_type: type[GPUFFNRoutedExpertsModelRunner] = GPUFFNRoutedExpertsModelRunner
 
     def __init__(self, settings: GPUFFNConfig, args: Namespace) -> None:
         """Hold the CPU-side launch facts; native work starts in ``prepare``."""
@@ -63,8 +51,6 @@ class DeepEPM2NFFNBackend:
         self.runner: GPUFFNRoutedExpertsModelRunner | None = None
         self.model: RoutedExpertsModel | None = None
         self._cancel_requested = threading.Event()
-        self._async = False
-        self._receiving = False
 
     def prepare(self, service: FFNService) -> None:
         """Bring this F rank from launch to paired with Attention.
@@ -101,17 +87,8 @@ class DeepEPM2NFFNBackend:
         )
         environment.initialize_device(config)
         environment.initialize_compute(config)
-        afd_config = parse_afd_config(config, expected_role="ffn")
-        self._async = (
-            afd_config.async_dp and afd_config.connector == ASYNC_AFDEP_CONNECTOR
-        )
-        runner_type = (
-            GPUFFNAsyncRoutedExpertsModelRunner
-            if self._async
-            else GPUFFNRoutedExpertsModelRunner
-        )
         with set_current_vllm_config(config):
-            self.runner = runner_type(
+            self.runner = self.runner_type(
                 config,
                 environment.device,
                 afd_cudagraph_policy=cudagraph_policy,
@@ -164,7 +141,6 @@ class DeepEPM2NFFNBackend:
     def start_receiver(self) -> None:
         """Select the GPU once on the receiving thread, as the Worker does."""
         self.environment.activate_thread()
-        self._receiving = True
 
     def execute_step(self) -> bool:
         """Run one control payload's step through the shared GPU runner method.
@@ -178,9 +154,6 @@ class DeepEPM2NFFNBackend:
         a peer failed), raises and fails the service with owners retained.
         """
         assert self.runner is not None
-        if self._async:
-            # Ends after the agreed stop step, never on a local request.
-            return self.runner.execute_connector_driven_step(cancel_requested=_never)
         return self.runner.execute_connector_driven_step(
             cancel_requested=self._cancel_requested.is_set
         )
@@ -196,34 +169,15 @@ class DeepEPM2NFFNBackend:
         mechanism as ``AFDFFNWorker.stop_ffn_server_loop``.
         """
         self._cancel_requested.set()
-        if self._async and isinstance(self.runner, GPUFFNAsyncRoutedExpertsModelRunner):
-            self.runner.request_stop()
-            return
         if self.runner is not None:
             control_plane = self.runner.connector.control_plane
             if control_plane is not None:
                 control_plane.close()
 
     def receiver_exited(self) -> None:
-        """Record on the receiver thread that its loop ended cleanly.
-
-        Async mode: the service loop leaves on a host stop before the agreed
-        stop step; run the remaining steps first, so every rank issues the
-        same steps.
-        """
+        """Record on the receiver thread that its loop ended cleanly."""
         assert self.runner is not None
-        runner = self.runner
-        if (
-            self._async
-            and self._receiving
-            and isinstance(runner, GPUFFNAsyncRoutedExpertsModelRunner)
-        ):
-            runner.request_stop()
-            while runner.execute_connector_driven_step(cancel_requested=_never):
-                pass
-            runner.drain()
-            runner.session.finish_receiver()
-        runner.mark_receiver_exited()
+        self.runner.mark_receiver_exited()
 
     def close(self) -> None:
         """Release CUDA graphs, DeepEP buffers, compute groups and weights.
