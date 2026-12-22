@@ -1,6 +1,6 @@
 # DeepSeek-V4.1-Flash: AFD against plain vLLM on H100
 
-As of 2026-12-20.
+As of 2026-12-21.
 
 Terms used below:
 
@@ -12,16 +12,18 @@ Terms used below:
   memory per engine for KV.
 - **Replay**: vLLM's SWA bounded replay for V4.1 prefill; AFD runs it only with a change that is not merged
   yet, branch [`feat/deepseek-v41-bounded-replay`](https://github.com/ms-llmd/afd-plugin/tree/feat/deepseek-v41-bounded-replay) (runs kv2 to
-  kv5, bal1, dbo1 and dbo2).
+  kv6, bal1, dbo1, dbo2, pd3 and ah2).
+- **DSpark**: vLLM's speculative decoding with DeepSeek-V4.1's own drafter. Runs kv6 and kv7 draft 3 tokens per
+  step with probabilistic drafting.
 - **DBO**: dual batch overlap. Each decode step is split into two microbatches, so one half's Attention runs
   while the other half's experts run on the FFN GPUs. On the V4.1 Attention only with a change that is not
   merged, branch [`feat/deepseek-v41-dbo`](https://github.com/ms-llmd/afd-plugin/tree/feat/deepseek-v41-dbo) (built on the replay branch).
 
-Every measured cell of the study, by experiment, except run kv1 (long conversations on 8 H100), which has no AFD cell to compare with. Plain vLLM leads on the short traces once its sessions are pinned, in P/D, and in decode-only runs until its KV cache is full. AFD’s one clear lead is with long conversations at 256 sessions, where it finishes 36% more requests per second at the same output tokens/s. DBO on the AFD Attention adds at most 8% decode output. All runs: DeepSeek-V4.1-Flash on H100 80 GB with vLLM 0.34.0; every AgentX cell is one 15-minute window, with output tok/s summed over the deployment. AgentX: agentx-harness 1.0.14 on the dataset semianalysisai/cc-traces-weka-062126 (revision 23f152f6); AFD runs use the plugin's CUDA DeepSeek-V4.1 adapter (vllm-project/afd-plugin#758).
+Every measured cell of the study, by experiment, except run kv1 (long conversations on 8 H100), which has no AFD cell to compare with. Plain vLLM leads on the short traces once its sessions are pinned and in decode-only runs until its KV cache is full; in P/D plain leads by 7% in output tokens/s and 4% in requests/s once both servers keep SWA bounded replay. AFD’s one clear lead is with long conversations at 256 sessions, where it finishes 36% more requests per second at the same output tokens/s; with DSpark on both sides it gives 6% more output tokens/s and 50% more requests per second. Spreading AFD over two nodes (12 Attention + 4 FFN GPUs) gives 20 to 34% less output per GPU than on one node. DBO on the AFD Attention adds at most 8% decode output. All runs: DeepSeek-V4.1-Flash on H100 80 GB with vLLM 0.34.0; every AgentX cell is one 15-minute window, with output tok/s summed over the deployment. AgentX: agentx-harness 1.0.14 on the dataset semianalysisai/cc-traces-weka-062126 (revision 23f152f6); AFD runs use the plugin's CUDA DeepSeek-V4.1 adapter (vllm-project/afd-plugin#758).
 
 ## Long conversations, 6 H100, sessions pinned
 
-AFD’s one clear lead is here: with the CPU KV cache on both sides, AFD 2A4F and plain vLLM DP6 give the same output tok/s at 256 sessions, and AFD finishes 36% more requests per second with a mean TTFT of 7.4 s against 84 s. At 128 sessions plain with the cache is 8% ahead; without it plain collapses there. Runs kv2 to kv5 (2026-12-19 and 20): AgentX traces up to 990K tokens, 1M context, every session pinned to one engine, 3 warmup requests per session. AFD runs SWA bounded replay. Plain runs 64 sequences per engine and CUDA graphs up to 32.
+AFD’s one clear lead is here: with the CPU KV cache on both sides, AFD 2A4F and plain vLLM DP6 give the same output tok/s at 256 sessions, and AFD finishes 36% more requests per second with a mean TTFT of 7.4 s against 84 s. With DSpark on both sides AFD stays ahead: 2,030 against 1,912 output tok/s and 2.93 against 1.95 requests/s. At 128 sessions plain with the cache is 8% ahead; without it plain collapses there. Runs kv2 to kv7 (2026-12-19 to 21): AgentX traces up to 990K tokens, 1M context, every session pinned to one engine, 3 warmup requests per session. AFD runs SWA bounded replay. Plain runs 64 sequences per engine and CUDA graphs up to 32 (with DSpark: decode graphs for 1 to 32 requests, no prefill graphs). DSpark drafts 3 tokens per step, probabilistic drafting.
 
 | Setup | Sessions | Output tok/s | Requests/s | TTFT mean / P95 (s) | ITL mean (ms) | Requests running, mean | GPU KV pool in use, mean | Run | Note |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
@@ -32,6 +34,8 @@ AFD’s one clear lead is here: with the CPU KV cache on both sides, AFD 2A4F an
 | AFD 2A4F | 128 | 1,521 | 2.21 | 2.7 / 14 | 86 | 143 | 35% | kv2 |  |
 | Plain DP6 + CPU cache | 256 | 1,544 | 1.97 | 84 / 171 | 67 | 113 | 94% | kv5 | most requests wait for a free slot; 1 failed request (client side) |
 | AFD 2A4F + CPU cache | 256 | 1,575 | 2.67 | 7.4 / 43 | 148 | 280 | 79% | kv5 | 256 sequences per Attention rank |
+| Plain DP6 + CPU cache + DSpark | 256 | 1,912 | 1.95 | 114 / 257 | 28 | 51 | 87% | kv7 | decode-only CUDA graphs, one CPU-cache load at a time |
+| AFD 2A4F + CPU cache + DSpark | 256 | 2,030 | 2.93 | 29 / 78 | 88 | 200 | 92% | kv6 | 256 sequences per Attention rank |
 
 ## Short traces, 6 H100, sessions pinned
 
@@ -70,12 +74,14 @@ AFD 1A4F beats unpinned plain DP5 (867 against 460 output tok/s at 64 sessions),
 
 ## Full P/D, 8 prefill + 8 decode H100
 
-Plain P/D serves 2.40 requests/s against 1.11 with an AFD decode tier, because AFD then needed the prefill tier off SWA bounded replay (the change that keeps replay on the AFD side came later and has not run in P/D); behind the same prefill, AFD decode ties plain decode. Run pd2 (2026-12-17): short traces, NIXL KV transfer, sessions not pinned; output tok/s for the whole 16-GPU deployment; running and KV pool on the decode tier.
+With SWA bounded replay on both servers, AFD decode comes within 7% of plain P/D: 1,610 against 1,737 output tok/s and 2.29 against 2.39 requests/s (run pd3, 2026-12-20). Before the bounded-replay change, AFD needed the prefill tier off replay and served 1.11 against 2.40 requests/s (run pd2, 2026-12-17); behind that same replay-off prefill, AFD decode matched plain decode in requests/s but produced 10% fewer output tok/s. Short traces, NIXL KV transfer, sessions not pinned; output tok/s for the whole 16-GPU deployment; running and KV pool on the decode tier.
 
 | Setup | Sessions | Output tok/s | Requests/s | TTFT mean / P95 (s) | ITL mean (ms) | Requests running, mean | GPU KV pool in use, mean | Run | Note |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| Plain prefill DP8 + plain decode DP8 | 64 | 1,737 | 2.39 | 13 / 32 | 16 | 31 | 5% | pd3 |  |
+| Plain prefill DP8 + AFD 4A4F decode, both with replay | 64 | 1,610 | 2.29 | 12 / 30 | 21 | 37 | 3% | pd3 |  |
 | Plain prefill DP8 + plain decode DP8 | 64 | 1,748 | 2.40 | 13 / 32 | 16 | 31 | 5% | pd2 |  |
-| Plain prefill DP8 without replay + AFD 4A4F decode | 64 | 755 | 1.11 | 54 / 98 | 16 | 15 | 1% | pd2 |  |
+| Plain prefill DP8 without replay + AFD 4A4F decode | 64 | 755 | 1.11 | 54 / 98 | 16 | 15 | 1% | pd2 | before the bounded-replay change |
 | Plain prefill DP8 + plain decode DP8, both without replay | 64 | 840 | 1.11 | 57 / 105 | 14 | 13 | 2% | pd2 |  |
 
 ## Decode-only, 8 H100, prefill faked
@@ -142,6 +148,19 @@ The profiler traces of run bal1 predicted more (each point read against the poin
 | 16K | 256 | 59.7 | 1.22 | 54.4 | 1.10x |
 
 Measured with DBO, the GPU step got only 1.02 to 1.13 times shorter: the round trip between Attention and FFN stays exposed with two microbatches, and DBO adds about 2 ms of host time per step.
+
+## Decode-only, two nodes (16 H100), 12 Attention + 4 FFN GPUs
+
+Two nodes give 20 to 34% less output per GPU than AFD 4A4F on one node at the same requests per Attention GPU. Run ah2 (2026-12-21): layout `6A2F,6A2F` (6 Attention and 2 FFN GPUs on each node), decode-bench connector, the client and loads of runs dec2 and dec3; the one-node column is those runs’ AFD 4A4F at the same requests per Attention GPU.
+
+| Context (tokens) | Concurrent requests | Per Attention GPU | Output tok/s, 16 GPUs | Per GPU | Per GPU, AFD 4A4F on one node | Change | Time per output token, mean (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 64K | 1,536 | 128 | 11,367 | 710 | 1,011 | −30% | 122 |
+| 64K | 3,072 | 256 | 14,309 | 894 | 1,351 | −34% | 195 |
+| 128K | 1,536 | 128 | 10,467 | 654 | 938 | −30% | 128 |
+| 128K | 2,304 | 192 | 12,444 | 778 | 1,064 | −27% | 162 |
+| 256K | 768 | 64 | 7,296 | 456 | 572 | −20% | 88 |
+| 256K | 1,152 | 96 | 8,673 | 542 | 682 | −21% | 111 |
 
 ## Answer checks
 
