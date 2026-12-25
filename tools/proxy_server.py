@@ -14,6 +14,8 @@
 # - Load balances requests to multiple prefiller and decoder servers.
 # - Supports OpenAI-compatible /v1/completions and /v1/chat/completions endpoints.
 # - Streams responses from backend servers to clients.
+# - Keeps each client session on one prefill instance and data-parallel rank, so
+#   later turns find the prefix cache of earlier ones (see Session affinity).
 #
 # Prerequisites:
 # - Python 3.10+
@@ -106,6 +108,20 @@
 # the proxy will wait and try until the instances to be started
 # or exceeding the number of attempts
 #
+# Session affinity
+# ----------------
+# Every data-parallel rank of a prefill instance has its own prefix cache. A
+# request that carries the session header (--session-header, X-Correlation-ID by
+# default) goes to the instance and rank its session is bound to; the rank is
+# passed to vLLM in X-data-parallel-rank. A new session is bound to the least
+# loaded rank. A session moves to the least loaded rank, and stays there, when
+# its own rank is ahead by more than --session-move-factor times the load of the
+# request. Requests without the header, and decode requests, are balanced by load
+# only. --no-session-affinity turns this off.
+#
+# The rank count of an instance is read from the engine labels of its /metrics;
+# --prefiller-dp-sizes sets it instead (needed with --disable-log-stats).
+#
 # Notes:
 # - You can scale the number of prefiller and decoder servers as needed.
 # - The proxy will round-robin requests to balance load.
@@ -122,11 +138,13 @@ import ipaddress
 import json
 import logging
 import os
+import re
 import sys
 import tempfile
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -148,6 +166,8 @@ except ImportError:
     pass
 
 
+# Compare roles with ==: with --workers > 1 the scheduler runs in __main__ and the
+# workers import this file as a module, so their members are not the same objects.
 class ServerRole(StrEnum):
     PREFILL = "prefill"
     DECODE = "decode"
@@ -162,13 +182,33 @@ class InstanceInfo:
     decoder_score: float
     decoder_host: str
     decoder_port: int
+    prefiller_rank: int | None = None
+    session_id: str | None = None
 
 
 TAINT_PRIORITY = 1e15
+DATA_PARALLEL_RANK_HEADER = "X-data-parallel-rank"
+MAX_TRACKED_SESSIONS = 100_000
+ENGINE_LABEL_PATTERN = re.compile(r'^vllm:.*[{,]engine="(\d+)"', re.MULTILINE)
 
 global_args: argparse.Namespace | None = None
 shared_scheduler: "SharedProxyScheduler | None" = None
 runtime: "WorkerRuntime | None" = None
+
+
+@dataclass
+class PrefillRank:
+    """Load of the session requests on one data-parallel rank."""
+
+    load: float = 0.0
+    sessions: int = 0
+
+
+@dataclass
+class SessionBinding:
+    server_key: str
+    rank: int
+    last_used: float
 
 
 @dataclass
@@ -179,6 +219,9 @@ class BackendServer:
     active_tokens: float = 0.0
     active_kv_cache: float = 0.0
     heap_seq: int = 0
+    # One entry until the rank count is known; no rank is sent to vLLM then.
+    ranks: list[PrefillRank] = field(default_factory=lambda: [PrefillRank()])
+    rank_count_known: bool = False
 
 
 @dataclass
@@ -243,7 +286,19 @@ class SharedProxyScheduler:
     not match) are skipped on pop.
     """
 
-    def __init__(self, prefiller_instances, decoder_instances):
+    def __init__(
+        self,
+        prefiller_instances: list[tuple[str, int]],
+        decoder_instances: list[tuple[str, int]],
+        *,
+        prefiller_dp_sizes: list[int] | None = None,
+        session_move_factor: float = 2.0,
+        session_idle_timeout: float = 3600.0,
+    ):
+        self._session_move_factor = session_move_factor
+        self._session_idle_timeout = session_idle_timeout
+        # Least recently used first.
+        self._sessions: OrderedDict[str, SessionBinding] = OrderedDict()
         self._lock = threading.RLock()
         self.request_num = 0
         self.waiting_nodes: dict[str, tuple[str, tuple[str, int], int]] = {}
@@ -257,6 +312,11 @@ class SharedProxyScheduler:
             self._add_server_no_lock(ServerRole.PREFILL, host, port)
         for host, port in decoder_instances:
             self._add_server_no_lock(ServerRole.DECODE, host, port)
+        if prefiller_dp_sizes is not None:
+            for (host, port), dp_size in zip(
+                prefiller_instances, prefiller_dp_sizes, strict=True
+            ):
+                self.set_prefill_rank_count(server_key(host, port), dp_size)
 
     def _pool(self, role: ServerRole) -> RolePools:
         return self._pools[role]
@@ -277,7 +337,7 @@ class SharedProxyScheduler:
     def _priority(self, role: ServerRole, entry: BackendServer, key: str) -> float:
         if key in self._pool(role).tainted:
             return TAINT_PRIORITY
-        if role is ServerRole.PREFILL:
+        if role == ServerRole.PREFILL:
             return entry.active_tokens + entry.active_kv_cache * 0.3
         return entry.active_tokens
 
@@ -376,6 +436,118 @@ class SharedProxyScheduler:
         self._push_heap(role, key)
         return {"key": key, "host": entry.host, "port": entry.port}
 
+    def get_prefillers_without_rank_count(self) -> list[tuple[str, str, int]]:
+        with self._lock:
+            return [
+                (key, entry.host, entry.port)
+                for key, entry in self.prefillers.items()
+                if not entry.rank_count_known
+            ]
+
+    def set_prefill_rank_count(self, key: str, rank_count: int) -> None:
+        with self._lock:
+            entry = self.prefillers.get(key)
+            if entry is None or entry.rank_count_known:
+                return
+            # Sessions seen so far were not held on a rank, so bind them anew.
+            self._forget_server_sessions({key})
+            entry.ranks.extend(PrefillRank() for _ in range(rank_count - 1))
+            entry.rank_count_known = True
+
+    def _unbind_session(self, session_id: str) -> None:
+        binding = self._sessions.pop(session_id, None)
+        if binding is not None and binding.server_key in self.prefillers:
+            self.prefillers[binding.server_key].ranks[binding.rank].sessions -= 1
+
+    def _forget_server_sessions(self, keys: set[str]) -> None:
+        for session_id in [
+            session_id
+            for session_id, binding in self._sessions.items()
+            if binding.server_key in keys
+        ]:
+            self._unbind_session(session_id)
+
+    def _expire_sessions(self, now: float) -> None:
+        while self._sessions:
+            session_id, binding = next(iter(self._sessions.items()))
+            idle = now - binding.last_used > self._session_idle_timeout
+            if not idle and len(self._sessions) < MAX_TRACKED_SESSIONS:
+                return
+            self._unbind_session(session_id)
+
+    def _rank_load(self, key: str, rank: int) -> float:
+        """Load of a rank, with an even share of the requests vLLM placed itself."""
+        entry = self.prefillers[key]
+        session_load = sum(r.load for r in entry.ranks)
+        unplaced_load = max(0.0, entry.active_kv_cache - session_load)
+        return entry.ranks[rank].load + unplaced_load / len(entry.ranks)
+
+    def _pick_session_rank(self, session_id: str, load: float) -> tuple[str, int]:
+        """Return the prefiller and rank of a session, binding or moving it."""
+        now = time.monotonic()
+        self._expire_sessions(now)
+        servers = self.prefillers
+        tainted = self._pool(ServerRole.PREFILL).tainted
+        candidates = [key for key in servers if key not in tainted] or list(servers)
+        if not candidates:
+            raise RuntimeError("No available prefill servers")
+        # Ranks are often idle between turns; the session count then spreads them.
+        target_load, _, _, target_rank, target_key = min(
+            (
+                self._rank_load(key, rank),
+                servers[key].ranks[rank].sessions,
+                servers[key].ordinal,
+                rank,
+                key,
+            )
+            for key in candidates
+            for rank in range(len(servers[key].ranks))
+        )
+
+        binding = self._sessions.get(session_id)
+        if binding is not None and binding.server_key in candidates:
+            bound_load = self._rank_load(binding.server_key, binding.rank)
+            if bound_load - target_load <= self._session_move_factor * load:
+                binding.last_used = now
+                self._sessions.move_to_end(session_id)
+                return binding.server_key, binding.rank
+            logger.info(
+                "Moving a session from %s rank %s (load %.0f) to %s rank %s (load "
+                "%.0f).",
+                binding.server_key,
+                binding.rank,
+                bound_load,
+                target_key,
+                target_rank,
+                target_load,
+            )
+
+        self._unbind_session(session_id)
+        self._sessions[session_id] = SessionBinding(target_key, target_rank, now)
+        servers[target_key].ranks[target_rank].sessions += 1
+        return target_key, target_rank
+
+    def _pick_prefiller(self, load: float, session_id: str | None) -> dict[str, Any]:
+        if session_id is None:
+            picked = self._pick_server(ServerRole.PREFILL, load, kv_cache=True)
+            return {**picked, "rank": None, "send_rank": False}
+        key, rank = self._pick_session_rank(session_id, load)
+        entry = self.prefillers[key]
+        entry.active_kv_cache += load
+        entry.ranks[rank].load += load
+        self._push_heap(ServerRole.PREFILL, key)
+        return {
+            "key": key,
+            "host": entry.host,
+            "port": entry.port,
+            "rank": rank,
+            "send_rank": len(entry.ranks) > 1,
+        }
+
+    def forget_session(self, session_id: str) -> None:
+        with self._lock:
+            self._unbind_session(session_id)
+
     def _release_load(
         self,
         role: ServerRole,
@@ -384,6 +556,7 @@ class SharedProxyScheduler:
         *,
         active_tokens: bool = False,
         kv_cache: bool = False,
+        rank: int | None = None,
     ) -> None:
         if not key or key not in self._pool(role).servers:
             return
@@ -392,27 +565,36 @@ class SharedProxyScheduler:
             entry.active_tokens -= load
         if kv_cache:
             entry.active_kv_cache = max(0.0, entry.active_kv_cache - load)
+        # A server removed and added again may have fewer ranks.
+        if rank is not None and rank < len(entry.ranks):
+            entry.ranks[rank].load = max(0.0, entry.ranks[rank].load - load)
         self._push_heap(role, key)
 
-    def begin_request(self, load: float) -> dict[str, Any]:
+    def begin_request(
+        self, load: float, session_id: str | None = None
+    ) -> dict[str, Any]:
         """Pick a prefiller, reserve KV pressure, and count it as an active request."""
         with self._lock:
-            picked = self._pick_server(ServerRole.PREFILL, load, kv_cache=True)
+            picked = self._pick_prefiller(load, session_id)
             self.request_num += 1
             return picked
 
-    def reserve_prefill_kv(self, load: float) -> dict[str, Any]:
+    def reserve_prefill_kv(
+        self, load: float, session_id: str | None = None
+    ) -> dict[str, Any]:
         """Pick a prefiller for recompute without bumping the active request count."""
         with self._lock:
-            return self._pick_server(ServerRole.PREFILL, load, kv_cache=True)
+            return self._pick_prefiller(load, session_id)
 
     def pick_decoder(self, load: float) -> dict[str, Any]:
         with self._lock:
             return self._pick_server(ServerRole.DECODE, load, active_tokens=True)
 
-    def release_prefill_kv(self, key: str, load: float) -> None:
+    def release_prefill_kv(
+        self, key: str, load: float, rank: int | None = None
+    ) -> None:
         with self._lock:
-            self._release_load(ServerRole.PREFILL, key, load, kv_cache=True)
+            self._release_load(ServerRole.PREFILL, key, load, kv_cache=True, rank=rank)
 
     def release_decoder(self, key: str, load: float) -> None:
         with self._lock:
@@ -425,11 +607,16 @@ class SharedProxyScheduler:
         decoder_key: str | None,
         decoder_load: float,
         release_prefill_kv: bool,
+        prefiller_rank: int | None = None,
     ) -> None:
         with self._lock:
             if release_prefill_kv:
                 self._release_load(
-                    ServerRole.PREFILL, prefiller_key, prefiller_load, kv_cache=True
+                    ServerRole.PREFILL,
+                    prefiller_key,
+                    prefiller_load,
+                    kv_cache=True,
+                    rank=prefiller_rank,
                 )
             self._release_load(
                 ServerRole.DECODE, decoder_key, decoder_load, active_tokens=True
@@ -494,6 +681,8 @@ class SharedProxyScheduler:
                 return True
 
             removed = False
+            if role == ServerRole.PREFILL:
+                self._forget_server_sessions(keys)
             for key in keys:
                 removed = pool.servers.pop(key, None) is not None or removed
                 self.waiting_nodes.pop(key, None)
@@ -512,6 +701,8 @@ class SharedProxyScheduler:
                 if not pool.tainted:
                     continue
                 keys = list(pool.tainted)
+                if role == ServerRole.PREFILL:
+                    self._forget_server_sessions(set(keys))
                 for key in keys:
                     pool.servers.pop(key, None)
                 pool.tainted.clear()
@@ -622,8 +813,33 @@ class NodeListener:
                 else:
                     self.scheduler.mark_waiting_retry(key, retries)
 
+            if args.session_affinity:
+                self.discover_rank_counts()
             self.scheduler.finalize_tainted_instances()
             time.sleep(args.waiting_retry_interval)
+
+    def discover_rank_counts(self) -> None:
+        """Read the data-parallel size of prefillers that have started."""
+        for key, host, port in self.scheduler.get_prefillers_without_rank_count():
+            try:
+                response = httpx.get(
+                    f"{build_server_url(host, port)}/metrics", timeout=5.0
+                )
+                response.raise_for_status()
+            except httpx.HTTPError as exc:
+                logger.debug("No metrics from prefiller %s yet: %s", key, exc)
+                continue
+            rank_count = len(set(ENGINE_LABEL_PATTERN.findall(response.text)))
+            if rank_count == 0:
+                logger.warning(
+                    "Prefiller %s reports no engines in /metrics; sessions are kept "
+                    "on the instance only. Set --prefiller-dp-sizes to keep them on "
+                    "a data-parallel rank.",
+                    key,
+                )
+            else:
+                logger.info("Prefiller %s has %s rank(s).", key, rank_count)
+            self.scheduler.set_prefill_rank_count(key, max(1, rank_count))
 
     @staticmethod
     async def check_instance_status(host: str, port: int) -> bool:
@@ -722,7 +938,53 @@ def parse_args() -> argparse.Namespace:
         choices=["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"],
         help="Log level for the proxy server.",
     )
+    parser.add_argument(
+        "--session-affinity",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Keep each session on one prefill instance and data-parallel rank.",
+    )
+    parser.add_argument(
+        "--session-header",
+        type=str,
+        default="X-Correlation-ID",
+        help="Request header that identifies the session.",
+    )
+    parser.add_argument(
+        "--prefiller-dp-sizes",
+        type=int,
+        nargs="+",
+        default=None,
+        help=(
+            "Data-parallel ranks behind each prefiller endpoint, in the order of "
+            "--prefiller-hosts. Read from each prefiller's /metrics by default."
+        ),
+    )
+    parser.add_argument(
+        "--session-move-factor",
+        type=float,
+        default=2.0,
+        help=(
+            "Move a session when its rank's load exceeds the least loaded rank's by "
+            "more than this many times the load of the request."
+        ),
+    )
+    parser.add_argument(
+        "--session-idle-timeout",
+        type=float,
+        default=3600.0,
+        help="Seconds after which an idle session is forgotten.",
+    )
     args = parser.parse_args()
+    if args.prefiller_dp_sizes is not None:
+        if len(args.prefiller_dp_sizes) != len(args.prefiller_hosts):
+            raise ValueError(
+                "Number of prefiller DP sizes must match number of prefiller hosts"
+            )
+        if min(args.prefiller_dp_sizes) < 1:
+            raise ValueError("Prefiller DP sizes must be positive")
+    if args.session_move_factor < 0:
+        raise ValueError("--session-move-factor must not be negative")
     if len(args.prefiller_hosts) != len(args.prefiller_ports):
         raise ValueError(
             "Number of prefiller hosts must match number of prefiller ports"
@@ -755,15 +1017,23 @@ def connect_shared_scheduler(proxy_port: int):
     return manager.get_scheduler()  # type: ignore[attr-defined]
 
 
+def create_scheduler(args: argparse.Namespace) -> SharedProxyScheduler:
+    return SharedProxyScheduler(
+        args.prefiller_instances,
+        args.decoder_instances,
+        prefiller_dp_sizes=args.prefiller_dp_sizes,
+        session_move_factor=args.session_move_factor,
+        session_idle_timeout=args.session_idle_timeout,
+    )
+
+
 def bootstrap_parent_process(args: argparse.Namespace) -> None:
     """Initialize cross-worker shared state before uvicorn spawns workers."""
     global shared_scheduler
     if args.workers <= 1:
         return
 
-    shared_scheduler = SharedProxyScheduler(
-        args.prefiller_instances, args.decoder_instances
-    )
+    shared_scheduler = create_scheduler(args)
     NodeListener(shared_scheduler)
 
     authkey = os.urandom(16)
@@ -779,9 +1049,7 @@ def _ensure_scheduler(args) -> SharedProxyScheduler:
     global shared_scheduler
     if shared_scheduler is not None:
         return shared_scheduler
-    shared_scheduler = SharedProxyScheduler(
-        args.prefiller_instances, args.decoder_instances
-    )
+    shared_scheduler = create_scheduler(args)
     NodeListener(shared_scheduler)
     return shared_scheduler
 
@@ -874,9 +1142,12 @@ async def send_request_to_service(
     request_id: str,
     max_retries: int = 3,
     base_delay: float = 0.2,
+    data_parallel_rank: int | None = None,
 ):
     req_data = build_prefill_request(req_data)
     headers = auth_headers(request_id)
+    if data_parallel_rank is not None:
+        headers[DATA_PARALLEL_RANK_HEADER] = str(data_parallel_rank)
     last_exc = None
     for attempt in range(1, max_retries + 1):
         try:
@@ -946,6 +1217,7 @@ async def _abort_prefill_selection(
     runtime: WorkerRuntime,
     prefiller_key: str,
     prefiller_score: float,
+    prefiller_rank: int | None,
     *,
     is_initial_request: bool,
 ) -> None:
@@ -957,9 +1229,12 @@ async def _abort_prefill_selection(
             None,
             0.0,
             release_prefill_kv=True,
+            prefiller_rank=prefiller_rank,
         )
     else:
-        await runtime.schedule("release_prefill_kv", prefiller_key, prefiller_score)
+        await runtime.schedule(
+            "release_prefill_kv", prefiller_key, prefiller_score, prefiller_rank
+        )
 
 
 async def _finish_instance(
@@ -972,6 +1247,7 @@ async def _finish_instance(
         info.decoder_key,
         info.decoder_score,
         release_prefill_kv,
+        info.prefiller_rank,
     )
 
 
@@ -981,6 +1257,7 @@ async def assign_instances(
     request_length: int,
     *,
     is_initial_request: bool,
+    session_id: str | None,
 ) -> InstanceInfo:
     runtime = get_runtime()
     args = get_global_args()
@@ -988,8 +1265,9 @@ async def assign_instances(
     decoder_score = calculate_decode_score(request_length)
     request_id = next_req_id()
     pick_prefill = "begin_request" if is_initial_request else "reserve_prefill_kv"
-    prefiller = await runtime.schedule(pick_prefill, prefiller_score)
+    prefiller = await runtime.schedule(pick_prefill, prefiller_score, session_id)
     prefiller_key = prefiller["key"]
+    prefiller_rank = prefiller["rank"]
 
     try:
         response = await send_request_to_service(
@@ -999,12 +1277,21 @@ async def assign_instances(
             request_id,
             max_retries=args.max_retries,
             base_delay=args.retry_delay,
+            data_parallel_rank=prefiller_rank if prefiller["send_rank"] else None,
         )
-    except Exception:
+    # BaseException: a client that disconnects cancels this task, and load left
+    # behind would keep sessions away from the rank for good.
+    except BaseException as exc:
+        server_failed = isinstance(exc, httpx.RequestError) or (
+            isinstance(exc, httpx.HTTPStatusError) and exc.response.is_server_error
+        )
+        if session_id is not None and server_failed:
+            await runtime.schedule("forget_session", session_id)
         await _abort_prefill_selection(
             runtime,
             prefiller_key,
             prefiller_score,
+            prefiller_rank,
             is_initial_request=is_initial_request,
         )
         raise
@@ -1015,11 +1302,12 @@ async def assign_instances(
 
     try:
         decoder = await runtime.schedule("pick_decoder", decoder_score)
-    except Exception:
+    except BaseException:
         await _abort_prefill_selection(
             runtime,
             prefiller_key,
             prefiller_score,
+            prefiller_rank,
             is_initial_request=is_initial_request,
         )
         raise
@@ -1035,6 +1323,8 @@ async def assign_instances(
         decoder_score=decoder_score,
         decoder_host=decoder["host"],
         decoder_port=decoder["port"],
+        prefiller_rank=prefiller_rank,
+        session_id=session_id,
     )
 
 
@@ -1049,6 +1339,7 @@ async def reassign_instances(
         "release_prefill_kv",
         previous_instance.prefiller_key,
         previous_instance.prefiller_score,
+        previous_instance.prefiller_rank,
     )
     await runtime.schedule(
         "release_decoder",
@@ -1056,7 +1347,11 @@ async def reassign_instances(
         previous_instance.decoder_score,
     )
     return await assign_instances(
-        api, req_data, request_length, is_initial_request=False
+        api,
+        req_data,
+        request_length,
+        is_initial_request=False,
+        session_id=previous_instance.session_id,
     )
 
 
@@ -1068,8 +1363,15 @@ async def handle_completions_impl(api: str, request: Request):
         req_data = await request.json()
         req_body = await request.body()
         request_length = len(req_body)
+        session_id = (
+            request.headers.get(args.session_header) if args.session_affinity else None
+        )
         instance_info = await assign_instances(
-            api, req_data, request_length, is_initial_request=True
+            api,
+            req_data,
+            request_length,
+            is_initial_request=True,
+            session_id=session_id or None,
         )
         stream_flag = bool(req_data.get("stream", False))
         chat_flag = "messages" in req_data
@@ -1099,6 +1401,7 @@ async def handle_completions_impl(api: str, request: Request):
                         "release_prefill_kv",
                         instance_info.prefiller_key,
                         instance_info.prefiller_score,
+                        instance_info.prefiller_rank,
                     )
                     released_kv = True
 

@@ -108,6 +108,27 @@ the locked revision, or the cell's directory already holds a result. It runs
 AgentX with `HF_HUB_OFFLINE=1`, so nothing is downloaded inside the window,
 and exits with AgentX's status.
 
+### Session affinity
+
+Each data-parallel rank of a prefill instance has its own prefix cache, so a
+session's next turn finds its prefix only on the rank that ran the previous
+one. AgentX names the session in `X-Correlation-ID`, and
+[`tools/proxy_server.py`](../../proxy_server.py) uses it by default to keep the
+session on one prefill instance and rank. A sub-agent is a session of its own.
+
+- The proxy reads the rank count from the prefill endpoint's `/metrics`, at
+  startup and then every `--waiting-retry-interval` (10 s) until the endpoint
+  answers. Start the run after the proxy has logged `Prefiller ... has 8
+  rank(s)`, or pass `--prefiller-dp-sizes 8`, one value per prefill endpoint.
+- A session moves when its rank is much busier than the least loaded one; the
+  proxy logs each move. A higher `--session-move-factor` (default 2) keeps
+  sessions in place longer, at the risk of overloading a rank.
+- `--no-session-affinity` balances by load only. Cells being compared must use
+  the same setting.
+
+The effect shows in the summary's prefill prefix-cache hit rate; check it
+together with TTFT and the prefill queue.
+
 Results, under `RESULT_DIR/RUN_ID/`:
 
 | File | Content |
