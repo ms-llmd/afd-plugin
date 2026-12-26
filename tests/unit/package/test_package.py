@@ -134,6 +134,12 @@ def test_register_afd_preserves_native_models_and_is_idempotent(registration):
         "AFDDeepseekV41ForCausalLM": (
             "afd_plugin.model_executor.models.npu.deepseek_v41:"
             "AFDDeepseekV41ForCausalLM"
+            if registration.device == "npu"
+            else "afd_plugin.model_executor.models.deepseek_v41:"
+            "AFDDeepseekV41ForCausalLM"
+        ),
+        "AFDDeepseekV41RoutedExperts": (
+            "afd_plugin.model_executor.models.deepseek_v41:AFDDeepseekV41RoutedExperts"
         ),
         "AFDDSparkDraftModel": (
             "afd_plugin.model_executor.models.npu.deepseek_v4_dspark:"
@@ -154,6 +160,9 @@ def test_register_afd_preserves_native_models_and_is_idempotent(registration):
         "AFDQwen3_5MoeForConditionalGeneration": (
             "afd_plugin.model_executor.models.qwen3_5:"
             "AFDQwen3_5MoeForConditionalGeneration"
+        ),
+        "AFDQwen3_5MoeRoutedExperts": (
+            "afd_plugin.model_executor.models.qwen3_5:AFDQwen3_5MoeRoutedExperts"
         ),
     }
     registration.plugin.register_afd()

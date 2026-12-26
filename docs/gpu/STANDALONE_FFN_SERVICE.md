@@ -12,9 +12,9 @@ and DBO path.
 
 | Supported | Rejected at startup |
 | --- | --- |
-| A registered CUDA routed-experts model in BF16, with block-FP8 (128×128) weights, DeepSeek-V4-Flash's MXFP4 experts on Marlin (`--moe-backend marlin`), or GLM-5.3's compressed-tensors MXFP4 experts (`--moe-backend auto`: Humming on SM90, TRT-LLM on SM100); see [Models](#models) | Unregistered models, other quantization, Qwen3 with dense layers or shared experts |
-| `DeepEPM2NAFDConnector`; the payload format follows the experts kernel | P2P, afdEP-direct, flexible placement |
-| F TP=1, EP over all F ranks, linear expert placement | EPLB, elastic EP, redundant experts, PP/CP, LoRA, speculative decoding |
+| A registered CUDA routed-experts model in BF16, with block-FP8 (128×128) weights, the MXFP4 experts of DeepSeek-V4-Flash or V4.1 on Marlin (`--moe-backend marlin`), or GLM-5.3's compressed-tensors MXFP4 experts (`--moe-backend auto`: Humming on SM90, TRT-LLM on SM100); see [Models](#models) | Unregistered models, other quantization, Qwen3 with dense layers or shared experts |
+| `DeepEPM2NAFDConnector`; the payload format follows the experts kernel (BF16 rows for MXFP4 experts on Marlin) | P2P, afdEP-direct, flexible placement |
+| F TP=1, EP over all F ranks, linear expert placement | EPLB, elastic EP, redundant experts, PP/CP, LoRA, speculative decoding (V4.1's DSpark runs on Attention alone) |
 | Eager, FULL_DECODE_ONLY CUDA graphs, DBO with two lanes (eager and graph) | Other graph modes, more than two micro-batches |
 | SM90 or newer (H100, H200, GB200) with the default `afdep` transport; SM80 or newer (for example A100, L4) with `transport: nccl` | GPUs older than the selected transport accepts |
 
@@ -30,15 +30,15 @@ Routing, shared experts and dense layers run on Attention.
 | Architecture | FFN model | F allocates |
 | --- | --- | --- |
 | `Qwen3MoeForCausalLM` (every layer MoE, no shared experts) | `AFDQwen3MoeRoutedExperts`, an FFN-only shell | `model.layers.<i>.mlp` only: gate and routed experts |
-| `Qwen3_5MoeForConditionalGeneration` (Qwen3.5/3.6, text-only with `--language-model-only`, no DBO) | `AFDQwen3_5MoeForConditionalGeneration`, the role-aware model | each layer's native MoE block: gate, gated shared expert and routed experts |
+| `Qwen3_5MoeForConditionalGeneration` (Qwen3.5/3.6, text-only with `--language-model-only`, no DBO) | `AFDQwen3_5MoeRoutedExperts`, an FFN-only shell | `model.layers.<i>.mlp.experts` only: routed experts |
 | `DeepseekV2ForCausalLM` (DeepSeek-V2-Lite) | `AFDDeepseekV2RoutedExperts`, an FFN-only shell | `model.layers.<i>.mlp` only on MoE layers: gate and routed experts |
 | `DeepseekV4ForCausalLM` (DeepSeek-V4-Flash, Attention TP1) | `AFDDeepseekV4ForCausalLM`, the role-aware model | each layer's native MoE block (gate, shared experts and routed experts), plus the embedding, final norm and LM head |
+| `DeepseekV41ForCausalLM` (text-only, service only, `--moe-backend marlin` for MXFP4 experts) | `AFDDeepseekV41RoutedExperts`, an FFN-only shell | `model.layers.<i>.ffn.experts` only: routed experts |
 | `Gemma4ForCausalLM` (through `--hf-overrides`, Attention TP1, no DBO) | `AFDGemma4RoutedExperts`, an FFN-only shell | `model.layers.<i>.experts` only: routed experts |
 | `GlmMoeDsaForCausalLM` (GLM-5.x, service only; validated with GLM-5.3 MXFP4xFP8 on GB200) | `AFDGlmMoeDsaRoutedExperts`, an FFN-only model | `model.layers.<i>.mlp` only on MoE layers: router and routed experts, no shared experts |
 
-Qwen3.5/3.6 and DeepSeek-V4 F hold the gate and shared experts of vLLM's
-native block but never run them (about 0.27 GiB per rank for
-Qwen3.6-35B-A3B).
+DeepSeek-V4 F holds the gate and shared experts of vLLM's native block but
+never runs them.
 
 ## Architecture
 
@@ -60,9 +60,10 @@ lanes, graphs and DBO order are identical to a `vllm serve` FFN. See the
 [FFN runtime design](../design/module/ffn_runtime.md#runtime-selection).
 
 Both the standalone FFN service and the DeepEP M2N `vllm serve` FFN load the
-Qwen3-MoE and DeepSeek-V2 experts-only shells, so F does not allocate the
+experts-only shell when the model has one, so F does not allocate the
 embedding, final norm and LM head (about 1.16 GiB per rank for Qwen3-30B-A3B
-and 0.78 GiB per rank for DeepSeek-V2-Lite).
+and 0.78 GiB per rank for DeepSeek-V2-Lite). The Qwen3.5/3.6 shell also leaves
+out the gate and shared expert (about 0.27 GiB per rank for Qwen3.6-35B-A3B).
 
 ## Launch
 

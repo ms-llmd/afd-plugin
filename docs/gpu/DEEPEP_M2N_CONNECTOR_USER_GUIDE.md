@@ -56,6 +56,18 @@ Supported models:
   E2E case runs). Attention warms up for minutes, so raise
   `afd_process_group_timeout_s`. See the
   [DeepSeek-V4-Flash recipes](../../recipe/gpu/DeepEPM2NAFDConnector/deepseek_v4_flash/README.md).
+- DeepSeek-V4.1 (`DeepseekV41ForCausalLM`), text-only with
+  `--language-model-only` and `--no-swa-bounded-replay`, at Attention TP 1 and
+  without DBO. Attention runs the gate, the shared experts and Engram; the FFN
+  builds only the routed experts. On the FFN, set `--moe-backend marlin` for
+  the MXFP4 experts. Attention keeps the Engram tables (about 190 GiB) in
+  host memory. DSpark speculative decoding (`{"method":"dspark"}`) runs on
+  Attention alone, with the drafter's experts whole on each Attention rank;
+  set `--moe-backend marlin` on Attention too, for those experts. The drafter
+  must be the target checkpoint's own: a speculative config with another
+  `model` or `revision` is rejected. See the
+  [recipes](../../recipe/gpu/DeepEPM2NAFDConnector/deepseek_v41_flash/README.md)
+  and the E2E cases in `tests/e2e/models/deepseek_v41_flash/test_gpu.py`.
 - Gemma 4 MoE (`Gemma4ForCausalLM`, through
   `--hf-overrides '{"architectures": ["Gemma4ForCausalLM"]}'` on every role),
   at Attention TP1 and without DBO. Attention runs the dense MLP and the
@@ -154,7 +166,7 @@ transport module is imported only when the connector initializes.
 | --- | --- | --- |
 | `afdep` (default) | [`afdep_comm.py`](../../afd_plugin/connectors/gpu/deepep_m2n/afdep_comm.py) | afdEP-comm, SM90+ |
 | `nccl` | [`nccl.py`](../../afd_plugin/connectors/gpu/deepep_m2n/nccl.py) | vLLM's NCCL only, SM80+ |
-| `nixl_afd` (experimental) | [`nixl_afd.py`](../../afd_plugin/connectors/gpu/deepep_m2n/nixl_afd.py) | NIXL with AFD mode (see [Installation](#installation)), SM90+, hidden size divisible by 256 |
+| `nixl_afd` (experimental) | [`nixl_afd.py`](../../afd_plugin/connectors/gpu/deepep_m2n/nixl_afd.py) | NIXL with AFD mode (see [Installation](#nixl-afd-transport-experimental)), SM90+, hidden size divisible by 256 |
 
 `nccl` moves rows with NCCL send/recv through vLLM's `PyNcclCommunicator`,
 one communicator per lane over the role world (FFN ranks, then Attention
@@ -204,11 +216,15 @@ services; upgrading one role at a time is not supported.
 ## Installation
 
 What the connector needs in addition to the plugin and vLLM depends on the
-selected [transport](#transports). `transport: nccl` uses the NCCL that vLLM
-already loads, so skip step 1 for it: it needs no afdEP-comm, NCCL device
-headers or `AFDEP_NCCL_ROOT`. See
+selected [transport](#transports). See
 [GPU installation](../installation.md#gpu-installation) for the extras each
 transport needs.
+
+For `transport: nccl`, skip step 1. It uses the NCCL that vLLM already
+loads and needs no afdEP-comm, NCCL device headers or `AFDEP_NCCL_ROOT`.
+For `transport: nixl_afd`, follow the
+[NIXL AFD installation steps](#nixl-afd-transport-experimental) in place of
+step 1.
 
 1. **afdEP-comm**, for `transport: afdep` only, installed by the plugin's
    `afdep` extra (the `afdep-comm` package, pinned in `pyproject.toml`).
@@ -244,89 +260,128 @@ transport needs.
      python -m afdep doctor --build
    ```
 
-   With `transport: nixl_afd` (experimental), NIXL AFD takes afdEP-comm's
-   place: a NIXL build whose `nixl.runtime.ep` has AFD mode
-   (NIXL's `dev/nixl_afd` branch, under review in
-   [ai-dynamo/nixl#2917](https://github.com/ai-dynamo/nixl/pull/2917), not
-   merged into NIXL `main` yet). NIXL's AFD mode needs a hidden size divisible
-   by 256.
-
-   The steps as tested in the `vllm/vllm-openai:v0.34.0` image (CUDA 13.0),
-   from NIXL's `dev/nixl_afd` branch at `2df93f25`:
-
-   1. Remove the image's NIXL 1.5.2 wheels. vLLM's MoE code imports them, and
-      with them installed the built NIXL's bindings failed to load (undefined
-      symbol):
-
-      ```bash
-      python -m pip uninstall -y nixl nixl-cu12 nixl-cu13
-      ```
-
-   2. Install Abseil as shared libraries, as NIXL's `contrib/Dockerfile` does.
-      With Meson's static Abseil, `libnixl_common.so` and `libserdes.so` each
-      carried a copy and `ElasticBuffer()` aborted:
-
-      ```bash
-      git clone --depth 1 --branch 20250814.2 https://github.com/abseil/abseil-cpp.git
-      cmake -S abseil-cpp -B abseil-cpp/build -DCMAKE_INSTALL_PREFIX=/usr/local \
-        -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_STANDARD=20 -DBUILD_SHARED_LIBS=ON \
-        -DABSL_PROPAGATE_CXX_STD=ON -DABSL_ENABLE_INSTALL=ON
-      cmake --build abseil-cpp/build -j 12 && cmake --install abseil-cpp/build && ldconfig
-      ```
-
-   3. Build UCX with CUDA, the GPU device API and its development headers, as
-      NIXL's EP
-      [requirements](https://github.com/ai-dynamo/nixl/blob/dev/nixl_afd/runtime/ep/README.md#requirements)
-      list. Across NVLink domains, build it with GDA (`--with-gda`, which needs
-      UCX's `gpunetio` submodule; the GitHub tarball leaves it out); in one
-      domain `--without-gda` works. `<ucx>` is the install prefix, `<cuda>`
-      the CUDA toolkit:
-
-      ```bash
-      ./autogen.sh
-      ./contrib/configure-release-mt --prefix=<ucx> --enable-shared --disable-static \
-        --disable-doxygen-doc --enable-optimizations --without-avx --enable-cma \
-        --enable-devel-headers --with-verbs --with-dm --without-gdrcopy \
-        --with-cuda=<cuda> --with-gda
-      make -j 12 && make install-strip
-      ```
-
-   4. Build and install NIXL with the EP runtime, as NIXL's
-      [EP installation](https://github.com/ai-dynamo/nixl/blob/dev/nixl_afd/runtime/ep/README.md#installation)
-      describes. Drop the `git checkout` to build the branch's latest commit
-      instead of the tested one; `nixl_cuda_arch_list` is `90` for H100 and
-      `100` for GB200:
-
-      ```bash
-      git clone --branch dev/nixl_afd https://github.com/ai-dynamo/nixl.git && cd nixl
-      git checkout 2df93f25
-      pip install meson ninja
-      export PKG_CONFIG_PATH=<ucx>/lib/pkgconfig
-      export CPATH=$(python -c "import nvidia, os; print(next(p for p in nvidia.__path__ if os.path.isdir(p + '/cu13/include')))")/cu13/include
-      meson setup build --prefix=/usr/local -Ducx_path=<ucx> -Dbuild_nixl_ep_runtime=true \
-        -Dnixl_cuda_arch_list=90 -Denable_plugins=UCX -Ddisable_gds_backend=true \
-        -Dbuild_examples=false -Dbuild_tests=false -Dwerror=false
-      meson compile -C build && meson install -C build
-      ```
-
-   5. Set the runtime paths of the Meson install (`<nixl>` is the NIXL clone)
-      and check that NIXL's AFD mode imports:
-
-      ```bash
-      lib=/usr/local/lib/$(uname -m)-linux-gnu
-      export PYTHONPATH=/usr/local/lib/python3/dist-packages:<nixl>/src/bindings/python/nixl-meta
-      export LD_LIBRARY_PATH=$lib:<ucx>/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
-      export NIXL_PLUGIN_DIR=$lib/plugins
-      python -c "from nixl.runtime import ep; assert hasattr(ep, 'AFDRole')"
-      ```
-
 2. **DeepGEMM**, only for `--moe-backend deep_gemm` (block-FP8
    checkpoints). Every vLLM `v0.34.0` CUDA build ships it, including the
    `vllm/vllm-openai` image. It compiles its kernels on first use, so the
    first start on a host is slower.
 
 3. A GPU with the transport's minimum compute capability on every rank:
-   9.0 or newer for `afdep`, 8.0 or newer for `nccl`.
+   9.0 or newer for `afdep` and `nixl_afd`, 8.0 or newer for `nccl`.
+
+### NIXL AFD transport (experimental)
+
+`transport: nixl_afd` runs dispatch and combine on NIXL's EP runtime in AFD
+mode, from NIXL's `dev/nixl_afd` branch (under review in
+[ai-dynamo/nixl#2917](https://github.com/ai-dynamo/nixl/pull/2917)).
+The tested commit is `2df93f25`.
+
+Before you start:
+
+- Tested in the `vllm/vllm-openai:v0.34.0` image (CUDA 13.0); the tested
+  setups are in [Supported configurations](../support.md).
+- Limits: hidden size divisible by 256; `num_sms`, `num_qps` and `network`
+  stay at their defaults; `combine_sm_handoff` stays off.
+- Run the steps in the image as root (they install into `/usr/local`).
+  `<ucx>` is the UCX install prefix, `<cuda>` the CUDA toolkit
+  (`/usr/local/cuda-13.0` in the image), `<nixl>` the NIXL directory of
+  Step 5. Keep it: the Python bindings load from it.
+
+**Step 1. Install the build tools.** UCX's `--with-cuda` also needs the
+CUDA NVML and runtime/driver development packages.
+
+```bash
+apt-get update && apt-get install -y --no-install-recommends git pybind11-dev pkg-config cmake \
+  autoconf automake libtool make libibverbs-dev librdmacm-dev libnuma-dev \
+  cuda-nvml-dev-13-0 cuda-cudart-dev-13-0 cuda-driver-dev-13-0
+```
+
+**Step 2. Remove the image's NIXL 1.5.2 wheels.** vLLM's MoE code imports
+them, and with them installed the built NIXL's bindings failed to load
+(undefined symbol).
+
+```bash
+python3 -m pip uninstall -y nixl nixl-cu12 nixl-cu13
+```
+
+**Step 3. Install Abseil as shared libraries** (from your work directory), as NIXL's
+`contrib/Dockerfile` does. With a static Abseil, `libnixl_common.so` and
+`libserdes.so` each carried a copy and `ElasticBuffer()` aborted.
+
+```bash
+git clone --depth 1 --branch 20250814.2 https://github.com/abseil/abseil-cpp.git
+cmake -S abseil-cpp -B abseil-cpp/build -DCMAKE_INSTALL_PREFIX=/usr/local \
+  -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_STANDARD=20 -DBUILD_SHARED_LIBS=ON \
+  -DABSL_PROPAGATE_CXX_STD=ON -DABSL_ENABLE_INSTALL=ON
+cmake --build abseil-cpp/build -j 12 && cmake --install abseil-cpp/build && ldconfig
+```
+
+**Step 4. Build UCX** (from your work directory) with CUDA and the GPU device
+API, at the UCX version NIXL builds by default (`v1.24.x`, see NIXL's
+[UCX prerequisites](https://github.com/ai-dynamo/nixl/tree/dev/nixl_afd#ucx)
+and EP
+[requirements](https://github.com/ai-dynamo/nixl/blob/dev/nixl_afd/runtime/ep/README.md#requirements)).
+
+- Several NVLink domains (for example two GB200 racks): keep `--with-gda`,
+  and check that `config.h` then has `#define HAVE_GDA 1` (configure drops
+  GDA silently when its prerequisites are missing).
+- One NVLink domain: `--without-gda` also works.
+
+```bash
+git clone --recurse-submodules --branch v1.24.x https://github.com/openucx/ucx.git && cd ucx
+./autogen.sh
+./contrib/configure-release-mt --prefix=<ucx> --enable-shared --disable-static \
+  --disable-doxygen-doc --enable-optimizations --without-avx --enable-cma \
+  --enable-devel-headers --with-verbs --with-dm --without-gdrcopy \
+  --with-cuda=<cuda> --with-gda
+make -j 12 && make install-strip
+cd ..
+```
+
+**Step 5. Build and install NIXL with the EP runtime** (from your work
+directory;
+[NIXL EP installation](https://github.com/ai-dynamo/nixl/blob/dev/nixl_afd/runtime/ep/README.md#installation)).
+
+- Set `-Dnixl_cuda_arch_list` to `90` on H100 or `100` on GB200.
+- The block builds the tested commit, fetched by its full hash.
+- The `CPATH` line finds the CUDA 13 headers of the image's `nvidia` wheels.
+
+```bash
+mkdir nixl && cd nixl && git init &&
+  git fetch https://github.com/ai-dynamo/nixl.git 2df93f250d08cbcf213f8156af5349152ea2ee0b && git checkout FETCH_HEAD
+python3 -m pip install meson ninja
+export PKG_CONFIG_PATH=<ucx>/lib/pkgconfig
+export CPATH=$(python3 -c "import nvidia, os; print(next(p for p in nvidia.__path__ if os.path.isdir(p + '/cu13/include')))")/cu13/include
+meson setup build --prefix=/usr/local -Ducx_path=<ucx> -Dbuild_nixl_ep_runtime=true \
+  -Dnixl_cuda_arch_list=90 -Denable_plugins=UCX -Ddisable_gds_backend=true \
+  -Dbuild_examples=false -Dbuild_tests=false -Dwerror=false
+meson compile -C build && meson install -C build
+```
+
+**Step 6. Set the runtime paths and check the install.** Every Attention and
+FFN process needs these variables, so set them in each role's launch
+environment too. If your jobs set `UCX_TLS` or `UCX_NET_DEVICES`, unset
+them in each role's environment. Set `NIXL_EP_JIT_CACHE_DIR` to `<cache>`, a
+directory only this NIXL and UCX build uses, as NIXL's
+[JIT cache notes](https://github.com/ai-dynamo/nixl/blob/2df93f250d08cbcf213f8156af5349152ea2ee0b/runtime/ep/README.md#jit-cache)
+ask.
+
+```bash
+lib=/usr/local/lib/$(uname -m)-linux-gnu
+export PYTHONPATH=/usr/local/lib/python3/dist-packages:<nixl>/src/bindings/python/nixl-meta
+export LD_LIBRARY_PATH=$lib:<ucx>/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+export NIXL_PLUGIN_DIR=$lib/plugins
+export NIXL_EP_JIT_CACHE_DIR=<cache>
+python3 -c "from nixl.runtime import ep; assert hasattr(ep, 'AFDRole')"
+```
+
+**Step 7. Select the transport** on both roles, in `connector_extra_config`:
+
+```json
+"connector_extra_config": {"transport": "nixl_afd"}
+```
+
+To test it, see the [GPU connector tests](../../tests/gpu/README.md) and the
+[E2E cases](../../tests/e2e/README.md#deepep-m2n-scenarios).
 
 ## Configuration
 
@@ -420,7 +475,7 @@ that sets `capacity_tokens_per_rank` explicitly must agree with Attention.
 | `--tensor-parallel-size` | FFN | Must be `1`. Attention may use TP > 1. |
 | Expert placement | FFN | `linear` (vLLM's default `--expert-placement-strategy`). |
 | `--all2all-backend` | FFN | `allgather_reducescatter` (vLLM's default). The connector moves the rows itself, so vLLM's MoE all-to-all never runs; this backend allocates no buffers and keeps vLLM's own DeepEP out of the process. |
-| `--moe-backend` | FFN | Selects the vLLM experts kernel the FFN runs. Only modular kernels (experts without the router) qualify: `auto` picks among them, and a monolithic backend fails at startup. `auto` picks among the kernels that take padded rows, as vLLM's DeepEP V2 does: DeepGEMM on block FP8 (the expert-major receive on Hopper), Triton on BF16, and on Hopper Humming for weight-only 4-bit experts when humming-kernels is installed. An explicit backend may also name Marlin (`marlin`), a `Standard` kernel, which runs on the `standard` wire; the wire format then follows that kernel. Other `Standard` kernels fail at startup. vLLM rejects `deep_gemm` on BF16 experts. `humming` builds `HummingGroupedExperts` with several FFN ranks and `HummingIndexedExperts` with one; `VLLM_HUMMING_MOE_GEMM_TYPE` (`grouped` or `indexed`) on the FFN overrides that. Humming keeps BF16 activations unless the FFN sets `VLLM_HUMMING_INPUT_QUANT_CONFIG='{"dtype":"float8e4m3","group_size":128,"quant_mode":"dynamic_group"}'`, which the FP8 payload needs; without it the payload is BF16. MXFP4 experts (GLM-5.3 MXFP4xFP8): TRT-LLM on SM100 (BF16 payload); `humming` on SM90, W4A8 on the checkpoint's block-128 FP8 activations (FP8 payload); `marlin` runs them W4A16 on the `standard` wire (BF16 payload). Do not set it on Attention. GPU-tested: Triton (BF16, block FP8), DeepGEMM (block FP8), Humming (block FP8, weight-only 4-bit) and Marlin (block FP8, `standard` wire). V4-Flash's MXFP4 experts also run on Marlin, over BF16 activations (GPU-tested on the `standard` wire). |
+| `--moe-backend` | FFN (and Attention for a V4.1 DSpark drafter's local experts) | Selects the vLLM experts kernel the FFN runs. Only modular kernels (experts without the router) qualify: `auto` picks among them, and a monolithic backend fails at startup. `auto` picks among the kernels that take padded rows, as vLLM's DeepEP V2 does: DeepGEMM on block FP8 (the expert-major receive on Hopper), Triton on BF16, and on Hopper Humming for weight-only 4-bit experts when humming-kernels is installed. An explicit backend may also name Marlin (`marlin`), a `Standard` kernel, which runs on the `standard` wire; the wire format then follows that kernel. Other `Standard` kernels fail at startup. vLLM rejects `deep_gemm` on BF16 experts. `humming` builds `HummingGroupedExperts` with several FFN ranks and `HummingIndexedExperts` with one; `VLLM_HUMMING_MOE_GEMM_TYPE` (`grouped` or `indexed`) on the FFN overrides that. Humming keeps BF16 activations unless the FFN sets `VLLM_HUMMING_INPUT_QUANT_CONFIG='{"dtype":"float8e4m3","group_size":128,"quant_mode":"dynamic_group"}'`, which the FP8 payload needs; without it the payload is BF16. Do not set it on Attention. MXFP4 experts (GLM-5.3 MXFP4xFP8): TRT-LLM on SM100 (BF16 payload); `humming` on SM90, W4A8 on the checkpoint's block-128 FP8 activations (FP8 payload); `marlin` runs them W4A16 on the `standard` wire (BF16 payload). GPU-tested: Triton (BF16, block FP8), DeepGEMM (block FP8), Humming (block FP8, weight-only 4-bit) and Marlin (block FP8, `standard` wire). V4-Flash's and V4.1-Flash's MXFP4 experts also run on Marlin, over BF16 activations (both GPU-tested on the `standard` wire; V4.1-Flash at `95c3d1f9`). |
 | `--enable-eplb` | Both | Not supported. |
 | `--enable-dbo` | Both | Optional, but must match on both roles. DBO uses exactly two micro-batches. |
 | CUDA graphs | Both | Eager or `FULL_DECODE_ONLY`. |
@@ -581,8 +636,8 @@ the DeepSeek-V2-Lite
 All transports:
 
 - Qwen3 MoE with every layer MoE and no shared expert, DeepSeek-V2,
-  text-only Qwen3.5/Qwen3.6 MoE without DBO, text-only Gemma 4 MoE at
-  Attention TP1 without DBO, or DeepSeek-V4 at Attention TP1.
+  text-only Qwen3.5/Qwen3.6 MoE without DBO, text-only DeepSeek-V4.1 or
+  Gemma 4 MoE at Attention TP1 without DBO, or DeepSeek-V4 at Attention TP1.
 - `compute_gate_on_attention=true` on both roles; EPLB is not supported.
 - FFN TP must be 1; FFN EP size equals `num_ffn_ranks`.
 - `num_experts` must be divisible by `num_ffn_ranks`.
@@ -621,8 +676,8 @@ All transports:
 `nixl_afd` (experimental):
 
 - SM90 or newer on every rank; the handshake rejects older GPUs.
-- NIXL with AFD mode installed (see [Installation](#installation)); across
-  NVLink domains, UCX built with GDA.
+- [NIXL with AFD mode](#nixl-afd-transport-experimental) installed. Across
+  NVLink domains, build UCX with GDA.
 - Rank placement as in [Supported layouts](#supported-layouts); across NVLink
   domains NIXL runs hybrid AFD (RDMA between domains).
 - Hidden size divisible by 256.
