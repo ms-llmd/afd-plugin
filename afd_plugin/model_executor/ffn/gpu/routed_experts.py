@@ -11,7 +11,7 @@ which hands the kernel what vLLM's DeepEP V2 receive hands it under DP+EP.
 - ``decomposed_routed_experts`` wraps the FFN model's construction so every
   ``RoutedExperts`` gets a modular kernel, picked by ``auto`` as for native
   DeepEP V2; an explicit ``--moe-backend`` may also name an allowed
-  ``Standard`` kernel, which reads the rows as the ``standard`` wire.
+  ``Standard`` kernel, with the receive contract selected by exact class.
 - ``FFNRoutedExperts`` binds each MoE layer after the load, describes the
   experts for the handshake (``spec``), sizes the workspaces (``reserve``)
   and returns one ``LayerExperts`` per layer (``layer``).
@@ -97,18 +97,22 @@ from afd_plugin.model_executor.ffn.gpu.wires.deep_v2 import (
     takes_fp8_block128_input,
 )
 from afd_plugin.model_executor.ffn.gpu.wires.standard import (
+    FlashInferMXFP4PrepareAndFinalize,
     StandardWorkerPrepareAndFinalize,
 )
 
 logger = logging.getLogger(__name__)
 
 # vLLM's experts kernels in the Standard format (not PaddedStandard) that the
-# FFN runs on received rows, as the ``standard`` wire (every id a valid
-# expert). vLLM's DeepEP V2 pairs only PaddedStandard kernels; any other
+# FFN runs on received rows, with every id a valid global expert (an inactive
+# slot uses the sentinel for the selected kernel). Any other
 # Standard kernel fails at load. A kernel joins the list only after it has run
 # on the ``standard`` wire on a device. Qualified names, so the FFN imports no
 # optional kernel package.
 _FUSED_MOE_EXPERTS: Final = "vllm.model_executor.layers.fused_moe.experts"
+FLASHINFER_MXFP4: Final = (
+    f"{_FUSED_MOE_EXPERTS}.flashinfer_cutedsl_mxfp4_moe.FlashInferCuteDSLMxfp4Experts"
+)
 STANDARD_EXPERTS: Final = frozenset(
     f"{_FUSED_MOE_EXPERTS}.{name}" for name in ("marlin_moe.MarlinExperts",)
 )
@@ -133,7 +137,7 @@ class _ReceivedRowsMoEConfig(FusedMoEConfig):
     vLLM's backend oracle only picks experts kernels that accept padded rows,
     as it does for native DeepEP V2. An explicit backend keeps ``Standard``,
     so the oracle also accepts a ``Standard`` kernel, which the FFN runs as
-    the ``standard`` wire if it is on the allow-list (Marlin).
+    the wire selected for that exact kernel class.
     """
 
     __slots__ = ()
@@ -474,6 +478,11 @@ def _wire_for(
     activation_format = kernel_cls.activation_format()
     if activation_format.is_superset(DeepEPV2WorkerPrepareAndFinalize.FORMAT):
         return DeepEPV2WorkerPrepareAndFinalize
+    if (
+        activation_format == FusedMoEActivationFormat.Standard
+        and _qualified_name(kernel_cls) == FLASHINFER_MXFP4
+    ):
+        return FlashInferMXFP4PrepareAndFinalize
     if _is_standard_experts(kernel_cls):
         return StandardWorkerPrepareAndFinalize
     standard = sorted(name.rsplit(".", 1)[1] for name in STANDARD_EXPERTS)
