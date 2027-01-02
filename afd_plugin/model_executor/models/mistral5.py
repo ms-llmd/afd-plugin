@@ -298,16 +298,21 @@ def _select_shortcut_topk(
     tp_rank = get_tensor_model_parallel_rank()
     forward_context = get_forward_context()
     raw_padding = get_moe_padding_mask(total_tokens)
+    # The graph fixes shard bounds, while the scheduler mask changes on replay.
+    # A full shard needs only a view of the current mask, even on nonzero ranks.
+    first = tp_rank * local_tokens
+    end = first + local_tokens
     if raw_padding is not None:
-        padded_mask = torch.ones(
-            local_tokens * tp_size,
-            dtype=raw_padding.dtype,
-            device=raw_padding.device,
-        )
-        padded_mask[:total_tokens] = raw_padding
-        local_padding = padded_mask[
-            tp_rank * local_tokens : (tp_rank + 1) * local_tokens
-        ]
+        if end <= total_tokens and raw_padding.is_contiguous():
+            local_padding = raw_padding[first:end]
+        else:
+            padded_mask = torch.ones(
+                local_tokens * tp_size,
+                dtype=raw_padding.dtype,
+                device=raw_padding.device,
+            )
+            padded_mask[:total_tokens] = raw_padding
+            local_padding = padded_mask[first:end]
         original_padding = forward_context.is_padding
         forward_context.is_padding = local_padding
         try:
@@ -321,7 +326,9 @@ def _select_shortcut_topk(
             runner, routed_input, router_logits, topk_indices_dtype
         )
 
-    return topk_weights, _unroute_tp_padding(topk_ids, total_tokens)
+    if end > total_tokens:
+        topk_ids = _unroute_tp_padding(topk_ids, total_tokens)
+    return topk_weights, topk_ids
 
 
 def _shortcut_dispatch_impl(

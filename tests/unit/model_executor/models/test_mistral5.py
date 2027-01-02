@@ -774,12 +774,11 @@ def test_building_an_afd_model_restores_vllm_classes(
     assert {name: getattr(adapter.native, name) for name in names} == native_objects
 
 
+@pytest.mark.parametrize("total_tokens", [5, 6])
 def test_shortcut_dispatch_tp2_slices_padding_mask_and_unroutes_tp_padding(
-    cpu_m2n, monkeypatch: pytest.MonkeyPatch
+    cpu_m2n, monkeypatch: pytest.MonkeyPatch, total_tokens: int
 ) -> None:
-    """At Attention TP=2, rank 1 receives rows [3, 4, PAD] for 5 tokens, slices
-    ForwardContext.is_padding to its local slice, and unroutes padding rows.
-    """
+    """Rank 1 must honor scheduler padding on both full and partial TP shards."""
     tp_rank1 = SimpleNamespace(world_size=2, rank_in_group=1)
     monkeypatch.setattr(parallel_state, "_TP", tp_rank1)
     config = _m2n_config(
@@ -794,9 +793,9 @@ def test_shortcut_dispatch_tp2_slices_padding_mask_and_unroutes_tp_padding(
     runner = model.model.layers[2].mlp.experts
     monkeypatch.setattr(parallel_state, "_TP", tp_rank1)
 
-    # 5 total tokens (rows 0..3 live, row 4 graph-padded), split across TP=2 ->
-    # local_tokens=3: rank 1 holds global rows [3 (live), 4 (graph-pad), 5 (tp-pad)].
-    is_padding = torch.tensor([False, False, False, False, True], dtype=torch.bool)
+    # Rank 1 receives one live row and two masked rows. The final row
+    # comes from either TP alignment or the scheduler.
+    is_padding = torch.arange(total_tokens) >= 4
     fake_fc = SimpleNamespace(no_compile_layers={}, is_padding=is_padding)
     for module in (adapter, remote):
         monkeypatch.setattr(module, "get_forward_context", lambda: fake_fc)
@@ -814,7 +813,7 @@ def test_shortcut_dispatch_tp2_slices_padding_mask_and_unroutes_tp_padding(
     afd_metadata = AFDForwardContextMetadata(
         connector=SimpleNamespace(),
         stage_idx=0,
-        tokens_lens=[5],
+        tokens_lens=[total_tokens],
         tokens_start_loc=[0],
         requests_start_loc=[0],
         num_stages=1,
