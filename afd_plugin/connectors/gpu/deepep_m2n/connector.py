@@ -77,6 +77,7 @@ NVLink domains use NCCL GIN over RDMA; see ``network.py``).
 from __future__ import annotations
 
 import itertools
+import os
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field, fields
@@ -122,6 +123,7 @@ from afd_plugin.connectors.gpu.deepep_m2n.network import (
     plan_network,
 )
 from afd_plugin.connectors.gpu.deepep_m2n.transport import (
+    AFDEP_COMM_TRANSPORT,
     DEFAULT_TRANSPORT,
     TRANSPORTS,
     CombineGridHandle,
@@ -234,6 +236,12 @@ class DeepEPM2NConfig(ConnectorExtraInfo):
         cpu_sync_min_tokens: Eager steps whose bucket is below this skip the
             host sync that reads receive counts; FFN ranks then allocate the
             worst-case receive size instead. ``0`` always syncs in eager mode.
+        early_collect: Experimental single-lane afdEP capture. Queue collect
+            immediately after dispatch and keep the join on the caller stream.
+        dispatch_sm_handoff: Experimental. On single-lane Attention within
+            one NVLink domain, gate captured compute on the start of the
+            afdEP dispatch grid. Requires explicit num_sms for grid validation.
+            CUDA may defer the gate until dispatch completes.
         combine_sm_handoff: Experimental. FFN, CUDA graphs with two lanes
             (DBO), one NVLink domain: a lane's expert pass waits until every
             block of the other lane's preceding combine has started, so the
@@ -258,6 +266,8 @@ class DeepEPM2NConfig(ConnectorExtraInfo):
     gpu_timeout_s: int = DEFAULT_TIMEOUT_S
     cpu_sync_min_tokens: int = 0
     combine_sm_handoff: bool = False
+    dispatch_sm_handoff: bool = False
+    early_collect: bool = False
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any] | None) -> DeepEPM2NConfig:
@@ -300,6 +310,16 @@ class DeepEPM2NConfig(ConnectorExtraInfo):
             raise ValueError("num_qps must be non-negative")
         if self.cpu_timeout_s <= 0 or self.gpu_timeout_s <= 0:
             raise ValueError("cpu_timeout_s and gpu_timeout_s must be positive")
+        if not isinstance(self.early_collect, bool):
+            raise ValueError("early_collect must be a boolean")
+        if self.early_collect and self.transport != AFDEP_COMM_TRANSPORT:
+            raise ValueError("early_collect requires afdep")
+        if not isinstance(self.dispatch_sm_handoff, bool):
+            raise ValueError("dispatch_sm_handoff must be a boolean")
+        if self.dispatch_sm_handoff and (
+            self.transport != AFDEP_COMM_TRANSPORT or not self.num_sms
+        ):
+            raise ValueError("dispatch_sm_handoff requires afdep and explicit num_sms")
         if not isinstance(self.combine_sm_handoff, bool):
             raise ValueError("combine_sm_handoff must be a boolean")
 
@@ -1323,12 +1343,33 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
                 ]
             if self.is_ffn:
                 self._init_combine_sm_handoff()
+            elif self.config.early_collect or self.config.dispatch_sm_handoff:
+                self._init_attention_overlap()
             self._precompile_dispatch_kernels()
         except Exception:
             self.close()
             raise
         _CONNECTORS[self._op_id] = self
         self._initialized = True
+
+    def _init_attention_overlap(self) -> None:
+        """Validate the single-clique launch assumptions before capture."""
+        lane = self._lanes(0)
+        if self.num_lanes != 1 or lane.logical_domain[0] != 1:
+            raise ValueError(
+                "Attention overlap requires one lane and one NVLink domain"
+            )
+        if (
+            self.config.early_collect
+            and os.getenv("AFDEP_FULL_ATTN_COLLECT_GRID", "0") != "0"
+        ):
+            raise ValueError("early_collect requires the one-block afdEP collect grid")
+        if self.config.dispatch_sm_handoff:
+            if not isinstance(lane, CombineStreamLane):
+                raise ValueError("dispatch_sm_handoff requires a communication stream")
+            self._handoff_gate = torch.zeros(
+                (1,), dtype=torch.int32, device=self.device
+            )
 
     def _limit_expert_sms(self, num_sms: int) -> None:
         """Size vLLM's DeepGEMM grid to leave the transport its SMs."""
@@ -1532,18 +1573,33 @@ class DeepEPM2NAFDConnector(AFDRoutedExpertsConnector):
                 bucket=plan.bucket,
                 read_host_counts=plan.do_cpu_sync,
             )
+        # The mixer can occupy every SM before the cooperative dispatch grid
+        # gets scheduled. Order its first GEMM after dispatch starts, leaving
+        # collection as the only dependency on the returned expert results.
+        if self.config.dispatch_sm_handoff and torch.cuda.is_current_stream_capturing():
+            assert isinstance(lane, CombineStreamLane)
+            assert self._handoff_gate is not None
+            node = capture_edges.launched_kernel(
+                lane.comm_stream, grid_x=self.config.num_sms
+            )
+            if node is None:
+                raise RuntimeError("afdEP dispatch capture tail does not match num_sms")
+            capture_edges.gate_on_launch_started(
+                torch.cuda.current_stream(self.device), node, self._handoff_gate
+            )
         _keep_alive_on(lane_stream, hidden_states, topk_ids, topk_weights)
 
     def combine_attention(
         self, ref_tensor: torch.Tensor, stage_idx: int
     ) -> torch.Tensor:
-        """Eager body of the combine custom op: defer launch, collect, return."""
+        """Collect on the dispatch lane and join it before returning."""
         self._check_initialized()
         lane_stream = self._lane_stream(stage_idx)
-        # Order combine after caller-stream compute so CUDA graph capture does
-        # not start source_collect() right after dispatch and spin SMs while
-        # Mixer/Shared Expert (or DBO's other micro-batch) are running.
-        self._fork_to(lane_stream)
+        # During capture, the single-block poll can overlap the local
+        # mixer and shared expert. Dispatch is already ordered on this lane.
+        # Preserve the caller-to-lane dependency for all other configurations.
+        if not (self.config.early_collect and torch.cuda.is_current_stream_capturing()):
+            self._fork_to(lane_stream)
         with torch.cuda.stream(lane_stream):
             combined = self._lanes(stage_idx).source_collect()
         if combined.shape != ref_tensor.shape:
