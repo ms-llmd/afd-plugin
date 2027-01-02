@@ -575,6 +575,54 @@ def test_the_unmasked_block_list_names_vllm_padded_kernel_classes():
         ), name
 
 
+@pytest.mark.parametrize("rank", range(4))
+def test_flashinfer_ep4_keeps_inactive_routes_outside_local_experts(rank):
+    """An offset-based kernel cannot use Marlin's extra expert map entry."""
+    buffers = deep_v2.ReceiveBuffers()
+    buffers.reserve(2, 10, torch.device("cpu"))
+    wire = routed_experts.FlashInferMXFP4PrepareAndFinalize(
+        rank_expert_offset=rank * 128,
+        num_local_experts=128,
+        num_experts=512,
+        buffers=buffers,
+    )
+    kernel = _cpu_experts(CPUStandardExperts)
+    kernel.moe_config = SimpleNamespace(
+        moe_parallel_config=SimpleNamespace(ep_rank=rank, ep_size=4),
+        num_local_experts=128,
+        num_experts=512,
+        experts_per_token=10,
+        hidden_dim=1536,
+        intermediate_size_per_partition=7168,
+    )
+    wire.post_init_setup(kernel)
+    rows = RoutedRows(
+        x=torch.zeros((2, 1536), dtype=torch.bfloat16),
+        x_scale=None,
+        topk_ids=torch.tensor([[0, 127] + [-1] * 8, [7] * 10], dtype=torch.int32),
+        topk_weights=torch.ones((2, 10)),
+        psum_recv_per_rank=torch.tensor([1], dtype=torch.int32),
+    )
+    with wire.receiving(rows):
+        _, _, _, ids, _ = wire.prepare(
+            rows.x,
+            rows.topk_weights,
+            rows.topk_ids,
+            512,
+            None,
+            False,
+            kernel.quant_config,
+            defer_input_quant=True,
+        )
+    assert ids[0, :2].tolist() == [rank * 128, rank * 128 + 127]
+    inactive = ids.flatten()[2:]
+    assert ((inactive >= 0) & (inactive < 512)).all()
+    assert (inactive // 128 != rank).all()
+    kernel.moe_config.moe_parallel_config.ep_rank = (rank + 1) % 4
+    with pytest.raises(ValueError, match="linear Flash EP4"):
+        wire.post_init_setup(kernel)
+
+
 def test_prepare_reads_only_the_rows_it_is_bound_to():
     """Why: a prepare step outside ``receiving`` would read another layer's or
     micro-batch's rows."""
