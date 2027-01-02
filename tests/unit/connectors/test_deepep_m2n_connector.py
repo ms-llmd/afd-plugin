@@ -180,6 +180,8 @@ def test_config_defaults_and_round_trip():
 
     assert config.transport == "afdep"
     assert config.combine_sm_handoff is False
+    assert config.dispatch_sm_handoff is False
+    assert config.early_collect is False
     assert DeepEPM2NConfig.from_mapping(config.to_mapping()) == config
 
 
@@ -216,6 +218,14 @@ def test_config_defaults_and_round_trip():
         ({"expert_num_sms": 131}, "expert_num_sms"),
         ({"cpu_timeout_s": 0}, "cpu_timeout_s"),
         ({"combine_sm_handoff": "yes"}, "combine_sm_handoff"),
+        ({"early_collect": "yes"}, "must be a boolean"),
+        ({"early_collect": True, "transport": "nccl"}, "requires afdep"),
+        ({"dispatch_sm_handoff": "yes"}, "must be a boolean"),
+        ({"dispatch_sm_handoff": True}, "explicit num_sms"),
+        (
+            {"dispatch_sm_handoff": True, "transport": "nccl", "num_sms": 28},
+            "requires afdep",
+        ),
         # afdEP-comm removed the switch: the transport is always role-specialized.
     ],
 )
@@ -2285,7 +2295,19 @@ def test_resolve_expert_hidden_size_prefers_moe_latent_size():
 
 
 @pytest.mark.parametrize("lane_dtype", [torch.bfloat16, torch.float32])
-def test_single_lane_attention_forks_and_joins_its_lane_stream(monkeypatch, lane_dtype):
+@pytest.mark.parametrize(
+    ("enabled", "early", "capturing"),
+    [
+        (False, False, True),
+        (True, True, False),
+        (True, False, True),
+        (False, True, True),
+        (True, True, True),
+    ],
+)
+def test_attention_lane_order(  # long-test: full stream protocol
+    monkeypatch, lane_dtype, enabled, early, capturing
+):
     """Single-lane Attention dispatches on its dedicated lane stream and joins
     before copying the combined output onto the caller stream.
 
@@ -2310,6 +2332,7 @@ def test_single_lane_attention_forks_and_joins_its_lane_stream(monkeypatch, lane
 
     class _AttnLane:
         topk_idx_dtype = torch.int64
+        comm_stream = "send"
 
         def source_dispatch(self, x, ids, weights, scale, *, bucket, read_host_counts):
             del ids, weights, scale, bucket, read_host_counts
@@ -2342,14 +2365,29 @@ def test_single_lane_attention_forks_and_joins_its_lane_stream(monkeypatch, lane
     weights = torch.ones((2, 2), dtype=torch.float32)
     ref = torch.zeros((2, 4), dtype=torch.bfloat16)
 
+    connector.config = DeepEPM2NConfig(
+        dispatch_sm_handoff=enabled, early_collect=early, num_sms=28
+    )
+    connector._handoff_gate = torch.zeros(1, dtype=torch.int32)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
+    edges = connector_module.capture_edges
+    monkeypatch.setattr(
+        edges, "launched_kernel", lambda stream, grid_x: (stream, grid_x)
+    )
+    monkeypatch.setattr(
+        edges,
+        "gate_on_launch_started",
+        lambda stream, node, gate: log.append(("launch_started", stream.name, node)),
+    )
     connector.dispatch_attention(x, ids, weights, stage_idx=0)
     combined = connector.combine_attention(ref, stage_idx=0)
 
     assert log == [
         ("wait_stream", "lane0", "main"),
         ("dispatch", "lane0", (2, 4)),
+        *([("launch_started", "main", ("send", 28))] if enabled and capturing else []),
         ("keep_alive", "lane0"),
-        ("wait_stream", "lane0", "main"),
+        *([] if early and capturing else [("wait_stream", "lane0", "main")]),
         ("collect", "lane0"),
         ("wait_stream", "main", "lane0"),
         ("keep_alive", "main"),
